@@ -18,7 +18,7 @@ pub(crate) fn attach(child: &mut Child) -> Result<Console, String> {
     let (notices, events) = mpsc::channel();
     let frame = Arc::new(Mutex::new(None));
     let slot = Arc::clone(&frame);
-    let paste: Arc<Mutex<Option<String>>> = Default::default();
+    let paste: Arc<Mutex<std::collections::VecDeque<String>>> = Default::default();
     let queued = Arc::clone(&paste);
     std::thread::spawn(move || read(stdout, &slot, &notices));
     std::thread::spawn(move || {
@@ -41,11 +41,17 @@ pub(crate) fn attach(child: &mut Child) -> Result<Console, String> {
                 // The script ignores this unless the VM has the NAT adapter.
                 Control::Link(up) => format!("link {}", u8::from(up)),
                 // The line Console::send_file prepared: copy, the host file and the guest folder.
-                Control::SendFile => match queued.lock().ok().and_then(|mut line| line.take()) {
+                Control::SendFile => match queued.lock().ok().and_then(|mut queue| queue.pop_front()) {
                     Some(line) => line,
                     None => continue,
                 },
-                Control::Motion(..) | Control::Eject | Control::Resize(..) | Control::Paste | Control::Monitor(_) => {
+                // No clipboard channel here. The payload is taken so a later
+                // file send cannot pick it up in place of its own.
+                Control::Paste => {
+                    let _ = queued.lock().map(|mut queue| queue.pop_front());
+                    continue;
+                }
+                Control::Motion(..) | Control::Eject | Control::Resize(..) | Control::Monitor(_) => {
                     continue;
                 }
             };

@@ -1,5 +1,6 @@
 //! A console for one child process. No TCP listener or shared credentials. Clipboard text
 //! moves only on request, in the directions the machine allows.
+use std::collections::VecDeque;
 use std::sync::{
     Arc, Mutex,
     mpsc::{Receiver, SyncSender},
@@ -56,7 +57,11 @@ pub struct Console {
     pub(crate) tx: SyncSender<Control>,
     pub(crate) events: Receiver<Notice>,
     pub(crate) frame: Arc<Mutex<Option<Frame>>>,
-    pub(crate) paste: Arc<Mutex<Option<String>>>,
+    /// Payloads queued by [`Console::send_clipboard`] and [`Console::send_file`],
+    /// one per queued command, in order. Each command takes its own payload, so
+    /// a later send cannot replace the text of one still waiting to be consumed,
+    /// and a command the queue refuses leaves no payload behind.
+    pub(crate) paste: Arc<Mutex<VecDeque<String>>>,
 }
 
 /// Whether host text is longer than [`Console::send_clipboard`] accepts. Automatic sync
@@ -79,8 +84,7 @@ impl Console {
             return Err("The host clipboard text is larger than 64 KiB and was not sent".into());
         }
         let count = text.chars().count();
-        *self.paste.lock().map_err(|e| e.to_string())? = Some(text);
-        self.send(Control::Paste)?;
+        self.queue_payload(Control::Paste, text)?;
         Ok(count)
     }
     /// Queue one host file of up to 64 MiB for a console that copies files itself, which only
@@ -103,8 +107,16 @@ impl Console {
         if unusable(source) || unusable(folder) {
             return Err("File names with control characters cannot be sent".into());
         }
-        *self.paste.lock().map_err(|e| e.to_string())? = Some(format!("copy\t{source}\t{folder}"));
-        self.send(Control::SendFile)
+        self.queue_payload(Control::SendFile, format!("copy\t{source}\t{folder}"))
+    }
+    /// Queue a command and its payload together. The payload lock is held across
+    /// the send, so the consumer cannot take the command before its payload is
+    /// in place, and a refused command queues no payload for a later one to take.
+    fn queue_payload(&self, cmd: Control, payload: String) -> Result<(), String> {
+        let mut queue = self.paste.lock().map_err(|e| e.to_string())?;
+        self.send(cmd)?;
+        queue.push_back(payload);
+        Ok(())
     }
     pub fn next_event(&self) -> Option<Notice> {
         self.events.try_recv().ok()
@@ -140,3 +152,22 @@ fn a_hyperv_copy_goes_to_the_folder_of_a_guest_path_that_keeps_the_file_name() {
 #[cfg(qemu_host)]
 #[path = "qemu.rs"]
 pub(crate) mod qemu;
+
+#[test]
+fn each_queued_send_keeps_its_own_payload_and_a_refused_one_queues_none() {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Control>(2);
+    let (_notices, events) = std::sync::mpsc::channel();
+    let console = Console { tx, events, frame: Default::default(), paste: Default::default() };
+    // A manual send, then an automatic one before either is consumed: the
+    // second cannot replace the first send's text.
+    console.send_clipboard("manual".into()).unwrap();
+    console.send_clipboard("automatic".into()).unwrap();
+    // The command queue is full, so this send is refused and queues no payload
+    // for a later command to pick up by mistake.
+    assert!(console.send_clipboard("refused".into()).is_err());
+    assert_eq!(rx.try_recv().unwrap(), Control::Paste);
+    assert_eq!(rx.try_recv().unwrap(), Control::Paste);
+    assert!(rx.try_recv().is_err());
+    let queued: Vec<String> = console.paste.lock().unwrap().drain(..).collect();
+    assert_eq!(queued, ["manual", "automatic"]);
+}

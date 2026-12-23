@@ -258,6 +258,12 @@ impl Manager {
     }
 
     fn commit(&mut self, mut next: Library) -> Result<(), Error> {
+        // Retain only what saving writes: automatic sync with no direction is
+        // omitted from the file, so keeping it here would make the next save
+        // through this manager conflict with its own previous one.
+        for machine in &mut next.machines {
+            machine.config.clipboard = machine.config.clipboard.normalized();
+        }
         // Another BoxCraft may have saved since this one read the library. Its change and this one are kept
         // when they touch different machines. Disk operations do not come through here and still refuse.
         for _ in 0..3 {
@@ -337,5 +343,23 @@ mod tests {
         assert!(matches!(first.update(a, named("mine")), Err(Error::Storage(boxcraft_io::Error::Conflict))));
         assert_eq!(Manager::open(Some(first.path.clone())).unwrap().get(a).unwrap().config.name, "A3");
         let _ = c;
+    }
+
+    #[test]
+    fn automatic_sync_with_no_direction_saves_twice_through_one_manager() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.json");
+        let mut manager = Manager::open(Some(path.clone())).unwrap();
+        let config = Definition {
+            name: "A".into(),
+            clipboard: Clipboard { automatic: true, ..Default::default() },
+            ..Default::default()
+        };
+        let id = manager.create(config.clone()).unwrap();
+        // The retained library matches the file, so editing again is no conflict.
+        assert_eq!(manager.get(id).unwrap().config.clipboard, Clipboard::default());
+        manager.update(id, Definition { name: "A2".into(), ..config.clone() }).unwrap();
+        manager.update(id, Definition { name: "A3".into(), ..config }).unwrap();
+        assert_eq!(Manager::open(Some(path)).unwrap().get(id).unwrap().config.name, "A3");
     }
 }

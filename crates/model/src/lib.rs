@@ -283,6 +283,14 @@ impl Clipboard {
     /// Largest UTF-8 text passed in either direction. Longer text is refused, never truncated.
     pub const MAX_BYTES: usize = 64 * 1024;
 
+    /// The value saving and reloading produces: automatic sync with no direction
+    /// it can act in is left out of the file, so it does not survive a round trip.
+    /// Retaining the unnormalized value would make the next save through the same
+    /// manager compare against a disk state it never wrote and report a conflict.
+    pub fn normalized(self) -> Self {
+        Self { automatic: self.automatic && !self.is_off(), ..self }
+    }
+
     /// No direction is allowed, so nothing is shared, whatever automatic sync says.
     pub fn is_off(&self) -> bool {
         !(self.to_guest || self.to_host)
@@ -343,6 +351,10 @@ fn automatic_clipboard_sync_is_off_until_chosen_and_each_direction_still_gates_i
     assert_eq!(serde_json::from_str::<Definition>(&written).unwrap(), config);
     let alone = Definition { clipboard: Clipboard { automatic: true, ..Default::default() }, ..Default::default() };
     assert!(!serde_json::to_string(&alone).unwrap().contains("clipboard"));
+    // Normalizing is exactly what a save and reload does to that choice, and it
+    // leaves a choice with a direction alone.
+    assert_eq!(alone.clipboard.normalized(), Clipboard::default());
+    assert_eq!(config.clipboard.normalized(), config.clipboard);
     assert!(!serde_json::to_string(&Definition::default()).unwrap().contains("clipboard"));
 }
 

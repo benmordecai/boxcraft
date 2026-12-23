@@ -173,7 +173,7 @@ pub(crate) fn attach(
     let (tx, rx) = mpsc::sync_channel(1024);
     let (events, feed) = mpsc::channel();
     let frame = Arc::new(Mutex::new(None));
-    let paste = Arc::new(Mutex::new(None));
+    let paste: Arc<Mutex<std::collections::VecDeque<String>>> = Default::default();
     let console = Console { tx, events: feed, frame: frame.clone(), paste: paste.clone() };
     let notify = events.clone();
     thread::spawn(move || {
@@ -343,9 +343,13 @@ pub(crate) fn attach(
                     Reset => json!({"execute":"system_reset"}),
                     PowerOff => json!({"execute":"quit"}),
                     // Files reach a QEMU guest through its agent socket, not this console.
-                    SendFile => continue,
+                    // Its payload is still taken, so no later paste can pick it up.
+                    SendFile => {
+                        let _ = paste.lock().map(|mut queue| queue.pop_front());
+                        continue;
+                    }
                     Paste => {
-                        let text = paste.lock().ok().and_then(|mut slot| slot.take());
+                        let text = paste.lock().ok().and_then(|mut queue| queue.pop_front());
                         // The machine's choice is enforced here, not only by the client.
                         if let Some(text) = text.filter(|_| clipboard.to_guest) {
                             let mut msg = vec![6, 0, 0, 0];

@@ -70,7 +70,7 @@ pub fn attach(disk: &Path, ended: Arc<AtomicBool>) -> Result<Console, String> {
     let (tx, rx) = mpsc::sync_channel::<Control>(256);
     let (notices, events) = mpsc::channel();
     let frame = Arc::new(Mutex::new(None));
-    let paste: Arc<Mutex<Option<String>>> = Default::default();
+    let paste: Arc<Mutex<std::collections::VecDeque<String>>> = Default::default();
     let link = Link { frame: Arc::clone(&frame), notices, paste: Arc::clone(&paste) };
     let disk = disk.to_owned();
     std::thread::spawn(move || {

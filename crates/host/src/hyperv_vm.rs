@@ -209,7 +209,7 @@ pub fn power(v2: &dyn Cim, vm: &Vm, control: Control) -> Result<Done, String> {
 pub(crate) struct Link {
     pub frame: Arc<Mutex<Option<Frame>>>,
     pub notices: Sender<Notice>,
-    pub paste: Arc<Mutex<Option<String>>>,
+    pub paste: Arc<Mutex<std::collections::VecDeque<String>>>,
 }
 
 /// How a console ended.
@@ -526,18 +526,21 @@ fn act(v2: &dyn Cim, vm: &Vm, control: Control, link: &Link) -> Result<Done, Str
         }
         Control::Link(up) => cable(v2, vm, up),
         Control::SendFile => {
-            let line = link.paste.lock().ok().and_then(|mut line| line.take());
+            let line = link.paste.lock().ok().and_then(|mut queue| queue.pop_front());
             match line.as_deref().and_then(|line| line.strip_prefix("copy\t")?.split_once('\t')) {
                 Some((source, folder)) => copy(v2, vm, source, folder),
                 None => Ok(Done::On(None)),
             }
         }
-        Control::Motion(..)
-        | Control::Eject
-        | Control::Resize(..)
-        | Control::Paste
-        | Control::Monitor(_)
-        | Control::Pointer(..) => Ok(Done::On(None)),
+        // No clipboard channel here. The payload is taken so a later file
+        // send cannot pick it up in place of its own.
+        Control::Paste => {
+            let _ = link.paste.lock().map(|mut queue| queue.pop_front());
+            Ok(Done::On(None))
+        }
+        Control::Motion(..) | Control::Eject | Control::Resize(..) | Control::Monitor(_) | Control::Pointer(..) => {
+            Ok(Done::On(None))
+        }
         control => power(v2, vm, control),
     }
 }

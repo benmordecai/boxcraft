@@ -81,7 +81,13 @@ pub fn load(path: &Path) -> Result<Library, Error> {
         return Err(Error::Version(doc.version));
     }
     doc.library.validate()?;
-    Ok(doc.library)
+    // A file naming automatic sync with no direction reads as the next save
+    // would write it, so comparing against it cannot invent a conflict.
+    let mut library = doc.library;
+    for machine in &mut library.machines {
+        machine.config.clipboard = machine.config.clipboard.normalized();
+    }
+    Ok(library)
 }
 
 /// Release the advisory lock explicitly. A concurrent child process can briefly

@@ -343,7 +343,7 @@ fn the_cable_and_a_file_copy_change_only_this_guests_settings() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("notes.txt");
     std::fs::write(&file, b"12345").unwrap();
-    *link.paste.lock().unwrap() = Some(format!("copy\t{}\tC:\\Users\\me", file.display()));
+    link.paste.lock().unwrap().push_back(format!("copy\t{}\tC:\\Users\\me", file.display()));
     let Done::On(Some(Said::Message(sent))) = act(&hyper_v, &vm, Control::SendFile, &link).unwrap() else { panic!() };
     assert!(sent.starts_with("Sent 5 bytes"), "{sent}");
     let Some(Value::List(copied)) = hyper_v.arg("CopyFilesToGuest", "CopyFileToGuestSettings").pop() else { panic!() };
