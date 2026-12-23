@@ -39,7 +39,15 @@ pub(crate) fn attach(child: &mut Child) -> Result<Console, String> {
                 // The script ignores this unless the VM has the NAT adapter.
                 Control::Link(up) => format!("link {}", u8::from(up)),
                 // The script's copy line: the host file and the guest folder.
-                Control::SendFile { source, folder } => format!("copy\t{source}\t{folder}"),
+                // Checked here as well as where it was queued, so this
+                // recipient never carries what the helper refuses; a
+                // refused copy is dropped, never written as a line.
+                Control::SendFile { source, folder } => {
+                    if super::check_send_file(&source, &folder).is_err() {
+                        continue;
+                    }
+                    format!("copy\t{source}\t{folder}")
+                }
                 // No clipboard channel here.
                 Control::Paste(_) => continue,
                 Control::Motion(..) | Control::Eject | Control::Resize(..) | Control::Monitor(_) => {
@@ -101,7 +109,11 @@ fn read(stdout: ChildStdout, slot: &Mutex<Option<Frame>>, notices: &mpsc::Sender
                 }
             }
             Some("N") => {
-                let notice = if parts.next() == Some("paused") { Notice::Paused } else { Notice::Running };
+                let notice = if parts.next() == Some("paused") {
+                    Notice::Paused
+                } else {
+                    Notice::Running { at: std::time::Instant::now() }
+                };
                 let _ = notices.send(notice);
             }
             Some("E") => {
@@ -111,7 +123,7 @@ fn read(stdout: ChildStdout, slot: &Mutex<Option<Frame>>, notices: &mpsc::Sender
                 let _ = notices.send(Notice::Guest(guest(line.get(2..).unwrap_or_default())));
             }
             Some("M") => {
-                let _ = notices.send(Notice::Message(line[1..].trim().to_owned()));
+                let _ = notices.send(Notice::message(line[1..].trim().to_owned()));
             }
             _ => {}
         }

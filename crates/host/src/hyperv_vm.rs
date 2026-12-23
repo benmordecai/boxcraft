@@ -181,9 +181,9 @@ pub enum Said {
 impl From<Said> for Notice {
     fn from(notice: Said) -> Self {
         match notice {
-            Said::Running => Notice::Running,
+            Said::Running => Notice::Running { at: std::time::Instant::now() },
             Said::Paused => Notice::Paused,
-            Said::Message(text) => Notice::Message(text),
+            Said::Message(text) => Notice::message(text),
         }
     }
 }
@@ -252,7 +252,8 @@ pub(crate) fn serve(v2: &dyn Cim, vm: &Vm, controls: &Receiver<Control>, link: &
         held: 0,
         told: String::new(),
     };
-    let _ = link.notices.send(if seen.paused { Notice::Paused } else { Notice::Running });
+    let _ =
+        link.notices.send(if seen.paused { Notice::Paused } else { Notice::Running { at: std::time::Instant::now() } });
     let mut tick = 0u64;
     loop {
         let mut point = None;
@@ -267,7 +268,7 @@ pub(crate) fn serve(v2: &dyn Cim, vm: &Vm, controls: &Receiver<Control>, link: &
                 if !seen.mouse {
                     if buttons != 0 && !seen.warned {
                         seen.warned = true;
-                        let _ = link.notices.send(Notice::Message(NO_POINTER.into()));
+                        let _ = link.notices.send(Notice::message(NO_POINTER.into()));
                     }
                     continue;
                 }
@@ -359,7 +360,7 @@ fn poll(v2: &dyn Cim, vm: &Vm, id: &str, seen: &mut Seen, tick: u64, link: &Link
         }
         State::Running if seen.paused => {
             seen.paused = false;
-            let _ = link.notices.send(Notice::Running);
+            let _ = link.notices.send(Notice::Running { at: std::time::Instant::now() });
         }
         _ => {}
     }
@@ -557,7 +558,9 @@ fn cable(v2: &dyn Cim, vm: &Vm, up: bool) -> Result<Done, String> {
 /// Copy one host file into a guest folder through the Guest Service Interface, which stays off until a file
 /// is first sent. An existing file is never replaced, and the folder must exist.
 fn copy(v2: &dyn Cim, vm: &Vm, source: &str, folder: &str) -> Result<Done, String> {
-    let size = std::fs::metadata(source).map_err(|e| format!("Cannot read {source} ({e})"))?.len();
+    // Checked here as well as where it was queued: a regular file within
+    // the limit, into an absolute guest folder, or nothing is copied.
+    let size = crate::check_send_file(source, folder)?;
     let prefix = literal(&format!("Microsoft:{}%", vm.id))?;
     let services =
         format!("SELECT * FROM Msvm_GuestServiceInterfaceComponentSettingData WHERE InstanceID LIKE {prefix}");

@@ -182,18 +182,18 @@ pub(crate) fn attach(
                 Notice::Error(err.to_owned())
             } else if v.get("return").is_some() {
                 match v["id"].as_str() {
-                    Some("eject") => Notice::Message("Ejected installer media".into()),
-                    Some("link-up") => Notice::Message("Network connected".into()),
-                    Some("link-down") => Notice::Message("Network disconnected".into()),
+                    Some("eject") => Notice::message("Ejected installer media".into()),
+                    Some("link-up") => Notice::message("Network connected".into()),
+                    Some("link-down") => Notice::message("Network disconnected".into()),
                     _ => continue,
                 }
             } else {
                 match v["event"].as_str() {
                     Some("STOP") => Notice::Paused,
-                    Some("RESUME") => Notice::Running,
-                    Some("RESET") => Notice::Message("Guest reset".into()),
-                    Some("POWERDOWN") => Notice::Message("Power button sent. Waiting for guest shutdown…".into()),
-                    Some("SHUTDOWN") => Notice::Message("Guest shutting down…".into()),
+                    Some("RESUME") => Notice::Running { at: std::time::Instant::now() },
+                    Some("RESET") => Notice::message("Guest reset".into()),
+                    Some("POWERDOWN") => Notice::message("Power button sent. Waiting for guest shutdown…".into()),
+                    Some("SHUTDOWN") => Notice::message("Guest shutting down…".into()),
                     _ => continue,
                 }
             };
@@ -349,12 +349,28 @@ pub(crate) fn attach(
                         // dropped here, where delivery would happen, not only
                         // where it was queued.
                         if clipboard.to_guest && paste.still_wanted() {
+                            // The recipient checks the text too, so a
+                            // command that reached this queue some other
+                            // way carries nothing the helpers refuse.
+                            if let Err(e) = super::check_clipboard_text(paste.text()) {
+                                let _ = events.send(Notice::Error(e));
+                                continue;
+                            }
                             let text = paste.text();
                             let mut msg = vec![6, 0, 0, 0];
                             msg.extend((text.len() as u32).to_be_bytes());
                             msg.extend(text.as_bytes());
                             let _turn = gate.lock();
-                            display.write_all(&msg)?;
+                            // The receive thread holds this gate across
+                            // its writes, so the wait for it can outlast
+                            // the check above: hiding the console in
+                            // that wait moves the epoch, and the send is
+                            // dropped here instead of crossing after the
+                            // hide. A write already started cannot be
+                            // called back; a manual send stays eligible.
+                            if paste.still_wanted() {
+                                display.write_all(&msg)?;
+                            }
                         }
                         continue;
                     }
@@ -565,7 +581,7 @@ fn guest_cut(data: &[u8]) -> Cut {
         return Cut::Ignore;
     }
     if plain.len() > limit {
-        return Cut::Tell(Notice::Message("The guest clipboard text is larger than 64 KiB and was not copied".into()));
+        return Cut::Tell(Notice::message("The guest clipboard text is larger than 64 KiB and was not copied".into()));
     }
     let Some((len, text)) = plain.split_first_chunk::<4>() else { return Cut::Ignore };
     let Some(text) = text.get(..u32::from_be_bytes(*len) as usize) else { return Cut::Ignore };
@@ -576,7 +592,7 @@ fn guest_cut(data: &[u8]) -> Cut {
     } else if text.contains('\0') {
         // A host clipboard may cut the text at the NUL. Refuse it whole
         // rather than copy a truncation over the host's own text.
-        Cut::Tell(Notice::Message("The guest clipboard text holds a NUL character and was not copied".into()))
+        Cut::Tell(Notice::message("The guest clipboard text holds a NUL character and was not copied".into()))
     } else {
         Cut::Tell(Notice::Clipboard { text: text.to_owned(), at: std::time::Instant::now() })
     }
@@ -762,7 +778,7 @@ fn a_two_monitor_console_shows_one_monitor_at_a_time_and_places_the_pointer_on_i
         move || Ok(first),
         Some(second),
         (),
-        Some(Notice::Running),
+        Some(Notice::Running { at: std::time::Instant::now() }),
         Clipboard::default(),
     );
     let wait = Duration::from_secs(5);
@@ -874,7 +890,7 @@ fn guest_clipboard_messages_are_text_only_and_bounded() {
         matches!(guest_cut(&provide(&most)), Cut::Tell(Notice::Clipboard { text: t, .. }) if t.len() == most.len())
     );
     let over = vec![b'a'; Clipboard::MAX_BYTES + 1];
-    assert!(matches!(guest_cut(&provide(&over)), Cut::Tell(Notice::Message(_))));
+    assert!(matches!(guest_cut(&provide(&over)), Cut::Tell(Notice::Message { .. })));
     // A declared length beyond the payload is dropped, not read out of bounds.
     let mut lying = flate2::write::ZlibEncoder::new(vec![0x10, 0, 0, 1], flate2::Compression::fast());
     lying.write_all(&[0, 0, 1, 0, b'a']).unwrap();
@@ -914,7 +930,15 @@ fn clipboard_text_crosses_qemu_only_in_the_allowed_direction() {
     let viewer = |to_guest| {
         let path = socket.clone();
         let allow = Clipboard { to_guest, to_host: !to_guest, automatic: false };
-        attach(io::sink(), io::empty(), move || connect(&path), None, (), Some(Notice::Running), allow)
+        attach(
+            io::sink(),
+            io::empty(),
+            move || connect(&path),
+            None,
+            (),
+            Some(Notice::Running { at: std::time::Instant::now() }),
+            allow,
+        )
     };
     let (sender, receiver) = (viewer(true), viewer(false));
     let copied = |console: &Console| loop {
@@ -951,7 +975,7 @@ fn embedded_console_roundtrip() {
     while std::time::Instant::now() < until {
         if let Some(e) = console.next_event() {
             match e {
-                Notice::Running => running = true,
+                Notice::Running { .. } => running = true,
                 Notice::Error(e) => panic!("{e}"),
                 _ => {}
             }
@@ -970,8 +994,10 @@ fn embedded_console_roundtrip() {
         console.send(action.clone()).unwrap();
         loop {
             let notice = console.events.recv_timeout(Duration::from_secs(3)).unwrap();
-            if matches!((&action, &notice), (Control::Pause, Notice::Paused) | (Control::Resume, Notice::Running))
-                || matches!((&action, &notice), (Control::Reset, Notice::Message(m)) if m == "Guest reset")
+            if matches!(
+                (&action, &notice),
+                (Control::Pause, Notice::Paused) | (Control::Resume, Notice::Running { .. })
+            ) || matches!((&action, &notice), (Control::Reset, Notice::Message { text: m, .. }) if m == "Guest reset")
             {
                 break;
             }

@@ -225,7 +225,7 @@ fn the_console_draws_types_and_sends_only_the_last_move_before_a_click() {
     let frame = link.frame.lock().unwrap().take().unwrap();
     assert_eq!((frame.width, frame.height), (2, 1));
     assert_eq!(frame.pixels[..4], [255, 0, 0, 255]);
-    assert!(matches!(events.try_recv(), Ok(Notice::Running)));
+    assert!(matches!(events.try_recv(), Ok(Notice::Running { .. })));
 }
 
 #[test]
@@ -266,7 +266,8 @@ fn without_the_guests_mouse_driver_the_pointer_is_dropped_with_one_warning() {
         }
     });
     assert!(!hyper_v.methods().iter().any(|m| m.starts_with("Set")));
-    let warnings = events.try_iter().filter(|n| matches!(n, Notice::Message(m) if m == NO_POINTER)).count();
+    let warnings =
+        events.try_iter().filter(|n| matches!(n, Notice::Message { text: m, .. } if m == NO_POINTER)).count();
     assert_eq!(warnings, 1);
 }
 
@@ -392,7 +393,7 @@ fn the_console_follows_a_pause_made_elsewhere_and_passes_on_the_guests_report() 
         tx.borrow_mut().take();
     });
     let said: Vec<_> = events.try_iter().collect();
-    assert!(matches!(said[..], [Notice::Running, Notice::Paused, Notice::Guest(_)]), "{said:?}");
+    assert!(matches!(said[..], [Notice::Running { .. }, Notice::Paused, Notice::Guest(_)]), "{said:?}");
     let Notice::Guest(guest) = &said[2] else { unreachable!() };
     assert_eq!((guest.os.as_str(), guest.addresses.as_slice()), ("Alpine Linux", &["10.0.0.5".to_owned()][..]));
     // Paused: no picture is taken.

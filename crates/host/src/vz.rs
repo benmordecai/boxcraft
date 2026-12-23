@@ -208,14 +208,18 @@ fn read(input: impl Read, slot: &Mutex<Option<Frame>>, notices: &mpsc::Sender<No
                 }
             }
             Some("N") => {
-                let notice = if parts.next() == Some("paused") { Notice::Paused } else { Notice::Running };
+                let notice = if parts.next() == Some("paused") {
+                    Notice::Paused
+                } else {
+                    Notice::Running { at: std::time::Instant::now() }
+                };
                 let _ = notices.send(notice);
             }
             Some("E") => {
                 let _ = notices.send(Notice::Error(line[1..].trim().to_owned()));
             }
             Some("M") => {
-                let _ = notices.send(Notice::Message(line[1..].trim().to_owned()));
+                let _ = notices.send(Notice::message(line[1..].trim().to_owned()));
             }
             _ => {}
         }
@@ -233,10 +237,10 @@ fn reads_frames_and_notices_and_stops_at_a_bad_header() {
     let frame = slot.lock().unwrap().take().unwrap();
     assert_eq!((frame.width, frame.height), (2, 1));
     assert_eq!(frame.pixels, [3, 2, 1, 255, 6, 5, 4, 255]);
-    assert!(matches!(events.try_recv(), Ok(Notice::Running)));
+    assert!(matches!(events.try_recv(), Ok(Notice::Running { .. })));
     assert!(matches!(events.try_recv(), Ok(Notice::Paused)));
     assert!(matches!(events.try_recv(), Ok(Notice::Error(text)) if text == "No  display"));
-    assert!(matches!(events.try_recv(), Ok(Notice::Message(text)) if text == "Needs macOS 14"));
+    assert!(matches!(events.try_recv(), Ok(Notice::Message { text, .. }) if text == "Needs macOS 14"));
     assert!(events.try_recv().is_err());
     read(&b"F 2 2 8\n12345678"[..], &slot, &notices);
     assert!(slot.lock().unwrap().is_none());
@@ -323,7 +327,10 @@ fn apple_console_roundtrip() {
     for (action, expected) in [(Control::Pause, "paused"), (Control::Resume, "running")] {
         console.send(action).unwrap();
         let notice = console.events.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(matches!((&notice, expected), (Notice::Paused, "paused") | (Notice::Running, "running")), "{notice:?}");
+        assert!(
+            matches!((&notice, expected), (Notice::Paused, "paused") | (Notice::Running { .. }, "running")),
+            "{notice:?}"
+        );
     }
     // A Linux text console follows a display smaller than the one it booted with. Needs macOS 14.
     console.send(Control::Resize(800, 600)).unwrap();

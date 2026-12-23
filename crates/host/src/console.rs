@@ -72,13 +72,14 @@ pub enum Control {
     Motion(i16, i16, u8),
     /// Ask the guest for a display of this many pixels. The guest decides whether to follow.
     Resize(u16, u16),
-    /// Offer this host text to the guest clipboard. Prefer
-    /// [`Console::send_clipboard`], which checks the text first.
+    /// Offer this host text to the guest clipboard. [`Console::send`]
+    /// checks the text the same way [`Console::send_clipboard`] does.
     Paste(Paste),
     /// Show this guest monitor, counted from 0. Frames, pointer positions and size requests follow it.
     Monitor(usize),
-    /// Copy this host file into the guest folder, keeping its name. Prefer
-    /// [`Console::send_file`], which checks the file and the path first.
+    /// Copy this host file into the guest folder, keeping its name.
+    /// [`Console::send`] checks the file and the folder the same way
+    /// [`Console::send_file`] does.
     SendFile {
         source: String,
         folder: String,
@@ -86,10 +87,22 @@ pub enum Control {
 }
 #[derive(Debug)]
 pub enum Notice {
-    Running,
+    /// The guest is running, and when the runner received the transition.
+    /// A guest copy the runner received after that moment crossed while
+    /// the guest ran, even when the client processes both notices in one
+    /// later batch.
+    Running {
+        at: std::time::Instant,
+    },
     Paused,
     Error(String),
-    Message(String),
+    /// Something the guest or the session did, and when the runner
+    /// received it. The time tells a guest copy received after a reset
+    /// from one queued before it, as with [`Notice::Running`].
+    Message {
+        text: String,
+        at: std::time::Instant,
+    },
     /// Text the guest copied, and when the runner received it. The client
     /// decides whether it reaches the host clipboard; the time tells a copy
     /// made while the console was shown and running from one queued before.
@@ -106,6 +119,13 @@ pub enum Notice {
     /// does. A QEMU guest changes this when its USB tablet driver starts or stops.
     Relative(bool),
 }
+impl Notice {
+    /// A message notice stamped when the runner received it.
+    pub fn message(text: String) -> Self {
+        Notice::Message { text, at: std::time::Instant::now() }
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct Frame {
     pub width: usize,
@@ -129,8 +149,63 @@ pub fn clipboard_text_limit() -> usize {
     boxcraft_model::Clipboard::MAX_BYTES
 }
 
+/// Whether host text may cross to the guest clipboard at all: some text,
+/// within the limit both directions share, and no NUL a guest agent could
+/// cut the text at. Every path that queues a paste asks here, so the
+/// generic [`Console::send`] cannot carry what the helpers refuse.
+pub(crate) fn check_clipboard_text(text: &str) -> Result<(), String> {
+    if text.is_empty() {
+        return Err("The host clipboard has no text".into());
+    }
+    if clipboard_text_too_large(text) {
+        return Err("The host clipboard text is larger than 64 KiB and was not sent".into());
+    }
+    if text.contains('\0') {
+        return Err("The host clipboard text holds a NUL character and was not sent".into());
+    }
+    Ok(())
+}
+
+/// Whether a host file may be copied into a guest folder: a regular file
+/// of up to 64 MiB, and an absolute guest folder, neither holding control
+/// characters a line-based helper could read as another command. Returns
+/// the file's size. Every path that queues or carries out a copy asks
+/// here, so the generic [`Console::send`] cannot carry what
+/// [`Console::send_file`] refuses.
+pub(crate) fn check_send_file(source: &str, folder: &str) -> Result<u64, String> {
+    let unusable = |text: &str| text.chars().any(char::is_control);
+    if unusable(source) || unusable(folder) {
+        return Err("File names with control characters cannot be sent".into());
+    }
+    let windows = folder.len() > 2
+        && folder.as_bytes()[1] == b':'
+        && matches!(folder.as_bytes()[2], b'\\' | b'/')
+        && folder.as_bytes()[0].is_ascii_alphabetic();
+    if !folder.starts_with('/') && !windows && !folder.starts_with(r"\\") {
+        return Err("Enter an absolute guest folder such as /tmp".into());
+    }
+    let meta = std::fs::metadata(source).map_err(|e| format!("Cannot read {source} ({e})"))?;
+    if !meta.is_file() {
+        return Err("Choose a regular file to send".into());
+    }
+    // The same limit as the QEMU guest agent path, so a machine behaves alike on both hosts.
+    if meta.len() > 64 << 20 {
+        return Err("Files over 64 MiB cannot be sent".into());
+    }
+    Ok(meta.len())
+}
+
 impl Console {
     pub fn send(&self, cmd: Control) -> Result<(), String> {
+        // The payload-carrying commands are checked here, not only in
+        // their helpers, so this generic path is no way around them.
+        match &cmd {
+            Control::Paste(paste) => check_clipboard_text(paste.text())?,
+            Control::SendFile { source, folder } => {
+                check_send_file(source, folder)?;
+            }
+            _ => {}
+        }
         self.tx.try_send(cmd).map_err(|e| match e {
             std::sync::mpsc::TrySendError::Full(_) => "The console is busy; try again".to_owned(),
             std::sync::mpsc::TrySendError::Disconnected(_) => "The console is closed".to_owned(),
@@ -149,15 +224,7 @@ impl Console {
         self.queue_paste(Paste::automatic(text, epoch))
     }
     fn queue_paste(&self, paste: Paste) -> Result<usize, String> {
-        if paste.text().is_empty() {
-            return Err("The host clipboard has no text".into());
-        }
-        if clipboard_text_too_large(paste.text()) {
-            return Err("The host clipboard text is larger than 64 KiB and was not sent".into());
-        }
-        if paste.text().contains('\0') {
-            return Err("The host clipboard text holds a NUL character and was not sent".into());
-        }
+        check_clipboard_text(paste.text())?;
         let count = paste.text().chars().count();
         self.send(Control::Paste(paste))?;
         Ok(count)
@@ -166,22 +233,11 @@ impl Console {
     /// Hyper-V's does. The guest path is new and ends with the file's own name. The outcome
     /// arrives as a message or an error notice.
     pub fn send_file(&self, source: &std::path::Path, guest_path: &str) -> Result<(), String> {
-        let unusable = |text: &str| text.chars().any(char::is_control);
-        let meta = source.metadata().map_err(|e| e.to_string())?;
-        if !meta.is_file() {
-            return Err("Choose a regular file to send".into());
-        }
-        // The same limit as the QEMU guest agent path, so a machine behaves alike on both hosts.
-        if meta.len() > 64 << 20 {
-            return Err("Files over 64 MiB cannot be sent".into());
-        }
         let name = source.file_name().and_then(|name| name.to_str()).ok_or("Expected a Unicode file name")?;
         let folder = copy_folder(name, guest_path)?;
         let source = source.to_str().ok_or("Expected a Unicode file path")?;
         let source = source.strip_prefix(r"\\?\").unwrap_or(source);
-        if unusable(source) || unusable(folder) {
-            return Err("File names with control characters cannot be sent".into());
-        }
+        check_send_file(source, folder)?;
         self.send(Control::SendFile { source: source.to_owned(), folder: folder.to_owned() })
     }
     pub fn next_event(&self) -> Option<Notice> {
@@ -213,6 +269,43 @@ fn a_hyperv_copy_goes_to_the_folder_of_a_guest_path_that_keeps_the_file_name() {
     for refused in ["", "a", "tmp/a", r"C:\Temp\a", "/tmp/"] {
         assert!(copy_folder("a", refused).is_err(), "{refused}");
     }
+}
+
+#[test]
+fn the_generic_send_refuses_what_the_clipboard_and_file_helpers_refuse() {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Control>(8);
+    let (_notices, events) = std::sync::mpsc::channel();
+    let console = Console { tx, events, frame: Default::default() };
+    // Empty, oversized and NUL-holding text is refused on the generic
+    // path exactly as send_clipboard refuses it, and queues nothing.
+    for text in ["".to_owned(), "x".repeat(clipboard_text_limit() + 1), "a\0b".to_owned()] {
+        assert!(console.send(Control::Paste(Paste::manual(text))).is_err());
+    }
+    assert!(rx.try_recv().is_err());
+    console.send(Control::Paste(Paste::manual("text".into()))).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(Control::Paste(_))));
+    // A directory, a missing file, a relative guest folder and control
+    // characters are refused on the generic path as send_file refuses
+    // them; a regular file into an absolute folder queues.
+    let dir = std::env::temp_dir();
+    let file = dir.join(format!("boxcraft-send-check-{}", std::process::id()));
+    std::fs::write(&file, b"12345").unwrap();
+    let source = file.to_str().unwrap().to_owned();
+    for (source, folder) in [
+        (dir.to_str().unwrap().to_owned(), "/tmp".to_owned()),
+        ("/no/such/file".to_owned(), "/tmp".to_owned()),
+        (source.clone(), "tmp".to_owned()),
+        (source.clone(), "/tmp\t/evil".to_owned()),
+    ] {
+        assert!(console.send(Control::SendFile { source, folder }).is_err());
+    }
+    assert!(rx.try_recv().is_err());
+    console.send(Control::SendFile { source, folder: "/tmp".into() }).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(Control::SendFile { .. })));
+    let _ = std::fs::remove_file(&file);
+    // The recipient-side check names the same refusals.
+    assert!(check_clipboard_text("").is_err());
+    assert!(check_send_file("/no/such/file", "/tmp").is_err());
 }
 
 #[cfg(qemu_host)]

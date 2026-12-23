@@ -7,7 +7,7 @@ use egui::{Color32, Event as Input, Key, TextureHandle, TextureOptions, Viewport
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 pub(super) struct Running {
@@ -70,6 +70,15 @@ pub(super) struct Running {
     /// manual transfer moves it, and the runner drops a queued automatic
     /// send from an earlier epoch instead of delivering superseded text.
     paste_epoch: Arc<AtomicU64>,
+    /// Held while a guest copy is committed to the host clipboard, by the
+    /// worker for an automatic copy and by the console for the manual
+    /// Devices copy and for cancelling. The epoch is rechecked inside
+    /// it, so a manual copy and a cancellation are each atomic with the
+    /// write they supersede: whichever takes it first finishes first,
+    /// and an automatic write that lost the race is dropped instead of
+    /// landing after the manual copy or after the console hid, parked,
+    /// paused or detached.
+    clipboard_commit: Arc<Mutex<()>>,
     /// A host clipboard read is with the worker, and whether focus returned
     /// while it ran, so the next read re-offers the current text.
     clipboard_read_pending: bool,
@@ -224,6 +233,7 @@ impl Running {
             clipboard_worker: None,
             clipboard_epoch: Arc::new(AtomicU64::new(0)),
             paste_epoch: Arc::new(AtomicU64::new(0)),
+            clipboard_commit: Arc::new(Mutex::new(())),
             clipboard_read_pending: false,
             clipboard_returned: false,
             clipboard_shown: visible,
@@ -341,10 +351,11 @@ impl Running {
     /// Drop automatic clipboard work in flight, so none of it applies after
     /// the console is shown again or after a manual transfer: moving both
     /// epochs makes worker jobs and queued automatic sends from before
-    /// stale wherever they are still waiting.
+    /// stale wherever they are still waiting. The commit lock is held
+    /// while the epochs move, so a write already committing finishes
+    /// before the cancellation returns and none starts after it.
     fn cancel_clipboard_work(&mut self) {
-        self.clipboard_epoch.fetch_add(1, Ordering::SeqCst);
-        self.paste_epoch.fetch_add(1, Ordering::SeqCst);
+        cancel_clipboard_epochs(&self.clipboard_epoch, &self.paste_epoch, &self.clipboard_commit);
         self.sync.cancel_pending();
         self.clipboard_read_pending = false;
         self.clipboard_returned = false;
@@ -360,6 +371,7 @@ impl Running {
                 let (jobs, asked) = mpsc::sync_channel::<ClipboardJob>(16);
                 let (done, results) = mpsc::channel::<ClipboardResult>();
                 let epoch = Arc::clone(&self.clipboard_epoch);
+                let commit = Arc::clone(&self.clipboard_commit);
                 let wake = ctx.clone();
                 std::thread::spawn(move || {
                     let clipboard = std::cell::RefCell::new(host_clipboard_limited());
@@ -367,6 +379,7 @@ impl Running {
                         let result = run_clipboard_job(
                             job,
                             &epoch,
+                            &commit,
                             &mut || match clipboard.borrow_mut().read_text() {
                                 Ok(text) => Ok(text),
                                 Err(craft_platform::clipboard::ClipboardError::TooLarge { .. }) => {
@@ -570,27 +583,39 @@ impl Running {
         let latest_clipboard = events.iter().rposition(|event| matches!(event, Notice::Clipboard { .. }));
         for (index, event) in events.into_iter().enumerate() {
             match event {
-                Notice::Running => {
+                Notice::Running { at } => {
                     // The guest's clock stood still while it was paused.
                     self.sync_time = self.status == "Paused";
                     if self.status != "Running" {
                         // Copies the runner received before the guest was
                         // running stay for the Devices command, and the
                         // host text is offered again: the guest clipboard
-                        // may be new since it last ran.
-                        self.clipboard_automatic_since = Instant::now();
+                        // may be new since it last ran. The cutoff is
+                        // when the runner received the transition, not
+                        // when this frame processes it, so a copy that
+                        // arrived after the guest resumed crosses even
+                        // when both notices land in one batch.
+                        self.clipboard_automatic_since = at;
                         self.clipboard_returned = true;
                     }
                     self.status = "Running";
                     self.info.clear();
                 }
                 Notice::Paused => {
+                    // Queued automatic work does not cross while the
+                    // guest stands still, and does not land after it
+                    // resumes either: the guest text stays for the
+                    // Devices command, and resuming re-offers the host
+                    // text afresh.
+                    self.cancel_clipboard_work();
                     self.status = "Paused";
                     self.info.clear();
                 }
-                Notice::Message(m) => {
+                Notice::Message { text: m, at } => {
                     if m == "Guest reset" {
-                        self.clipboard_automatic_since = Instant::now();
+                        // The cutoff is when the runner received the
+                        // reset, as with the running transition.
+                        self.clipboard_automatic_since = at;
                         self.clipboard_returned = true;
                     }
                     self.info = m;
@@ -634,7 +659,7 @@ impl Running {
                     let automatic = latest
                         && self.visible
                         && self.status == "Running"
-                        && at >= self.clipboard_automatic_since
+                        && copy_crosses_automatically(at, self.clipboard_automatic_since)
                         && self.session.clipboard().syncs_to_host();
                     match self.sync.guest_notice(&text) {
                         GuestNotice::Echo if automatic => {
@@ -998,8 +1023,14 @@ impl Running {
             Choice::Copy => {
                 // The manual copy supersedes automatic work still queued,
                 // which must not overwrite the host clipboard after it.
+                // Cancelling takes the commit lock first, so an automatic
+                // write already committing lands before this one and a
+                // queued one is stale when it reaches the lock; the
+                // manual write itself holds the lock, so it is the last
+                // of the two either way.
                 self.cancel_clipboard_work();
                 let Some(text) = self.guest_text.clone() else { return };
+                let _commit = lock_clipboard_commit(&self.clipboard_commit);
                 self.info = match host_clipboard().write_text(&text) {
                     Ok(_) => {
                         self.sync.wrote_to_host(text.clone());
@@ -1556,6 +1587,43 @@ fn host_clipboard_limited() -> craft_platform::clipboard::Clipboard {
     craft_platform::clipboard::Clipboard::new(craft_platform::clipboard::SystemClipboard::new()).limits(limits)
 }
 
+/// Detaching the console, or dropping it any other way while the guest
+/// runs on, cancels automatic clipboard work the same way hiding does:
+/// a queued automatic send never reaches the guest after the detach,
+/// and the old worker never replaces the host clipboard after it. A
+/// replacement console has its own epochs, so nothing here can leak
+/// into it.
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.cancel_clipboard_work();
+    }
+}
+
+/// The commit lock, taken even if a holder panicked: a poisoned lock
+/// must not turn every later clipboard commit into a panic of its own.
+fn lock_clipboard_commit(commit: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    commit.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Move both clipboard epochs under the commit lock. A write committing
+/// when the cancellation starts finishes first; a job still waiting for
+/// the lock finds its epoch stale when it gets it and writes nothing.
+fn cancel_clipboard_epochs(clipboard_epoch: &AtomicU64, paste_epoch: &AtomicU64, commit: &Mutex<()>) {
+    let _commit = lock_clipboard_commit(commit);
+    clipboard_epoch.fetch_add(1, Ordering::SeqCst);
+    paste_epoch.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Whether a guest copy the runner received at `at` may cross
+/// automatically, given automatic sync has been open since `since`:
+/// the running transition's reception time, so a copy received after
+/// the guest resumed crosses even when the console processes the
+/// transition and the copy in one later batch, and a copy received
+/// before it stays for the Devices command.
+fn copy_crosses_automatically(at: Instant, since: Instant) -> bool {
+    at >= since
+}
+
 /// The one worker automatic host clipboard work runs on. Jobs run in the
 /// order they were asked for, so a guest copy cannot be overwritten by an
 /// earlier one finishing after it, and no read or write stalls a frame.
@@ -1613,15 +1681,29 @@ enum WriteOutcome {
 }
 
 /// One automatic clipboard job, against the epoch it was asked in. The
-/// epoch is checked again immediately before any write, so work cancelled
-/// while it waited in the queue does not reach the host clipboard.
+/// epoch is checked again under the commit lock immediately before any
+/// write, so work cancelled while it waited in the queue, or while a
+/// manual copy or a cancellation held the lock, does not reach the host
+/// clipboard after either of them.
 fn run_clipboard_job(
     job: ClipboardJob,
     epoch: &AtomicU64,
+    commit: &Mutex<()>,
     read: &mut dyn FnMut() -> Result<Option<String>, ReadFailure>,
     write: &mut dyn FnMut(&str) -> Result<(), String>,
 ) -> ClipboardResult {
     let current = |asked: u64| epoch.load(Ordering::SeqCst) == asked;
+    // Commit one guest copy to the host clipboard, atomically with the
+    // manual copy and with cancellation: the epoch is rechecked inside
+    // the lock, so a copy superseded while it waited writes nothing.
+    let mut commit_write = |text: &str, asked: u64| {
+        let _commit = lock_clipboard_commit(commit);
+        if current(asked) {
+            write(text).map_or_else(WriteOutcome::Failed, |()| WriteOutcome::Wrote)
+        } else {
+            WriteOutcome::Cancelled
+        }
+    };
     match job {
         ClipboardJob::Read { returned, generation, epoch: asked } => {
             let outcome = if !current(asked) {
@@ -1643,24 +1725,14 @@ fn run_clipboard_job(
                     Ok(host) if host.as_deref() == Some(text.as_str()) => WriteOutcome::Echo,
                     // Oversized host text cannot be the guest's text, which
                     // is within the limit: the copy is fresh and crosses.
-                    Ok(_) | Err(ReadFailure::TooLarge) => {
-                        if current(asked) {
-                            write(&text).map_or_else(WriteOutcome::Failed, |()| WriteOutcome::Wrote)
-                        } else {
-                            WriteOutcome::Cancelled
-                        }
-                    }
+                    Ok(_) | Err(ReadFailure::TooLarge) => commit_write(&text, asked),
                     Err(ReadFailure::Failed(_)) => WriteOutcome::ReadFailed,
                 }
             };
             ClipboardResult::Checked { text, epoch: asked, outcome }
         }
         ClipboardJob::Write { text, epoch: asked } => {
-            let outcome = if current(asked) {
-                write(&text).map_or_else(WriteOutcome::Failed, |()| WriteOutcome::Wrote)
-            } else {
-                WriteOutcome::Cancelled
-            };
+            let outcome = commit_write(&text, asked);
             ClipboardResult::Wrote { text, epoch: asked, outcome }
         }
     }
@@ -1670,6 +1742,7 @@ fn run_clipboard_job(
 fn automatic_clipboard_jobs_write_only_in_their_epoch_and_only_when_fresh() {
     use std::cell::RefCell;
     let epoch = AtomicU64::new(1);
+    let commit = Mutex::new(());
     let written = RefCell::new(Vec::new());
     let mut write = |text: &str| {
         written.borrow_mut().push(text.to_owned());
@@ -1679,6 +1752,7 @@ fn automatic_clipboard_jobs_write_only_in_their_epoch_and_only_when_fresh() {
     let result = run_clipboard_job(
         ClipboardJob::Check { text: "hello".into(), epoch: 1 },
         &epoch,
+        &commit,
         &mut || Ok(Some("hello".into())),
         &mut write,
     );
@@ -1687,6 +1761,7 @@ fn automatic_clipboard_jobs_write_only_in_their_epoch_and_only_when_fresh() {
     let result = run_clipboard_job(
         ClipboardJob::Check { text: "hello".into(), epoch: 1 },
         &epoch,
+        &commit,
         &mut || Ok(Some("other".into())),
         &mut write,
     );
@@ -1695,6 +1770,7 @@ fn automatic_clipboard_jobs_write_only_in_their_epoch_and_only_when_fresh() {
     let result = run_clipboard_job(
         ClipboardJob::Check { text: "hello".into(), epoch: 1 },
         &epoch,
+        &commit,
         &mut || Err(ReadFailure::TooLarge),
         &mut write,
     );
@@ -1703,6 +1779,7 @@ fn automatic_clipboard_jobs_write_only_in_their_epoch_and_only_when_fresh() {
     let result = run_clipboard_job(
         ClipboardJob::Check { text: "hello".into(), epoch: 1 },
         &epoch,
+        &commit,
         &mut || Err(ReadFailure::Failed("refused".into())),
         &mut write,
     );
@@ -1713,7 +1790,7 @@ fn automatic_clipboard_jobs_write_only_in_their_epoch_and_only_when_fresh() {
     for job in
         [ClipboardJob::Check { text: "late".into(), epoch: 1 }, ClipboardJob::Write { text: "late".into(), epoch: 1 }]
     {
-        let result = run_clipboard_job(job, &epoch, &mut || Ok(Some("other".into())), &mut write);
+        let result = run_clipboard_job(job, &epoch, &commit, &mut || Ok(Some("other".into())), &mut write);
         let outcome = match result {
             ClipboardResult::Checked { outcome, .. } | ClipboardResult::Wrote { outcome, .. } => outcome,
             ClipboardResult::Read { .. } => panic!("a write outcome"),
@@ -1725,6 +1802,7 @@ fn automatic_clipboard_jobs_write_only_in_their_epoch_and_only_when_fresh() {
     let result = run_clipboard_job(
         ClipboardJob::Read { returned: false, generation: 0, epoch: 1 },
         &epoch,
+        &commit,
         &mut || panic!("a cancelled read must not read"),
         &mut |_| Ok(()),
     );
@@ -1733,10 +1811,74 @@ fn automatic_clipboard_jobs_write_only_in_their_epoch_and_only_when_fresh() {
     let result = run_clipboard_job(
         ClipboardJob::Read { returned: false, generation: 0, epoch: 2 },
         &epoch,
+        &commit,
         &mut || Err(ReadFailure::TooLarge),
         &mut |_| Ok(()),
     );
     assert!(matches!(result, ClipboardResult::Read { outcome: ReadOutcome::TooLarge, .. }));
+}
+
+#[test]
+fn a_manual_copy_and_a_cancellation_each_win_over_a_queued_automatic_write() {
+    // The manual Devices copy holds the commit lock while it writes, and
+    // cancelling moved the epoch under the same lock first. An automatic
+    // write that was waiting for the lock finds its epoch stale and
+    // writes nothing, so the manual copy is the final write.
+    let epoch = Arc::new(AtomicU64::new(1));
+    let paste_epoch = Arc::new(AtomicU64::new(0));
+    let commit = Arc::new(Mutex::new(()));
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let manual = lock_clipboard_commit(&commit);
+    // Cancellation cannot move the epochs while a commit holds the lock:
+    // it waits, so no write starts after the cancellation returns.
+    let (done, cancelled) = mpsc::channel();
+    let cancelling = {
+        let (epoch, paste_epoch, commit) = (Arc::clone(&epoch), Arc::clone(&paste_epoch), Arc::clone(&commit));
+        std::thread::spawn(move || {
+            cancel_clipboard_epochs(&epoch, &paste_epoch, &commit);
+            let _ = done.send(());
+        })
+    };
+    assert!(cancelled.recv_timeout(std::time::Duration::from_millis(100)).is_err());
+    assert_eq!(epoch.load(Ordering::SeqCst), 1);
+    drop(manual);
+    cancelled.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    cancelling.join().unwrap();
+    assert_eq!((epoch.load(Ordering::SeqCst), paste_epoch.load(Ordering::SeqCst)), (2, 1));
+    // The manual copy writes under the lock; the queued automatic write
+    // from epoch 1 then reaches the lock and is dropped.
+    {
+        let _commit = lock_clipboard_commit(&commit);
+        written.lock().unwrap().push("manual".to_owned());
+    }
+    for job in
+        [ClipboardJob::Check { text: "stale".into(), epoch: 1 }, ClipboardJob::Write { text: "stale".into(), epoch: 1 }]
+    {
+        let sink = Arc::clone(&written);
+        let result = run_clipboard_job(job, &epoch, &commit, &mut || Ok(Some("other".into())), &mut move |text| {
+            sink.lock().unwrap().push(text.to_owned());
+            Ok(())
+        });
+        let outcome = match result {
+            ClipboardResult::Checked { outcome, .. } | ClipboardResult::Wrote { outcome, .. } => outcome,
+            ClipboardResult::Read { .. } => panic!("a write outcome"),
+        };
+        assert_eq!(outcome, WriteOutcome::Cancelled);
+    }
+    assert_eq!(*written.lock().unwrap(), ["manual"]);
+}
+
+#[test]
+fn a_copy_received_after_the_guest_resumed_crosses_when_processed_late() {
+    // The runner received the running transition, then the guest copy,
+    // and the console processes both in a later batch: the cutoff is the
+    // transition's reception time, so the copy crosses. A copy received
+    // before the transition stays for the Devices command.
+    let resumed = Instant::now();
+    let copied_after = resumed + std::time::Duration::from_millis(1);
+    let copied_before = resumed - std::time::Duration::from_millis(1);
+    assert!(copy_crosses_automatically(copied_after, resumed));
+    assert!(!copy_crosses_automatically(copied_before, resumed));
 }
 
 /// What a guest copy notice is, as far as the notice alone can tell.

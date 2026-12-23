@@ -909,10 +909,10 @@ impl Instance {
         let mut stream = self.monitor("monitor").map_err(|e| self.unanswered(e))?;
         let status = request(&mut stream, "query-status").map_err(channel)?;
         let notice = match status["status"].as_str() {
-            Some("running") => Notice::Running,
+            Some("running") => Notice::Running { at: std::time::Instant::now() },
             Some("paused") => Notice::Paused,
             Some("io-error") => Notice::Error("Guest stopped after an I/O error. Check disk space.".into()),
-            _ => Notice::Message(format!("Guest state {}", status["status"])),
+            _ => Notice::message(format!("Guest state {}", status["status"])),
         };
         stream.get_ref().set_read_timeout(None).map_err(text)?;
         let writer = stream.get_ref().try_clone().map_err(text)?;
