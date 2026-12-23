@@ -236,9 +236,9 @@ impl Console {
         let name = source.file_name().and_then(|name| name.to_str()).ok_or("Expected a Unicode file name")?;
         let folder = copy_folder(name, guest_path)?;
         let source = source.to_str().ok_or("Expected a Unicode file path")?;
-        let source = source.strip_prefix(r"\\?\").unwrap_or(source);
-        check_send_file(source, folder)?;
-        self.send(Control::SendFile { source: source.to_owned(), folder: folder.to_owned() })
+        let source = send_file_source(source);
+        check_send_file(&source, folder)?;
+        self.send(Control::SendFile { source, folder: folder.to_owned() })
     }
     pub fn next_event(&self) -> Option<Notice> {
         self.events.try_recv().ok()
@@ -246,6 +246,23 @@ impl Console {
     pub fn frame(&self) -> Option<Frame> {
         self.frame.lock().ok()?.take()
     }
+}
+
+/// The host path a copy carries, with a Windows verbatim prefix taken
+/// off: the helper that receives the path does not take the prefix, and
+/// a verbatim UNC path keeps its leading pair of separators, so
+/// `\\?\UNC\server\share\file` becomes `\\server\share\file`
+/// rather than the relative `UNC\server\share\file` a plain prefix
+/// strip would leave. A verbatim drive path becomes the plain drive
+/// path, and any other path is carried as it is.
+fn send_file_source(source: &str) -> String {
+    if let Some(rest) = source.strip_prefix(r"\\?\")
+        && let Some(share) = rest.get(4..)
+        && rest[..4].eq_ignore_ascii_case(r"UNC\")
+    {
+        return format!(r"\\{share}");
+    }
+    source.strip_prefix(r"\\?\").unwrap_or(source).to_owned()
 }
 
 /// The guest folder for a file called `name` sent to `guest_path`. Hyper-V takes a folder and
@@ -258,6 +275,17 @@ fn copy_folder<'a>(name: &str, guest_path: &'a str) -> Result<&'a str, String> {
         return Err(format!("Hyper-V keeps the file's name. End the guest path with /{name}"));
     }
     Ok(if folder.is_empty() { "/" } else { folder })
+}
+
+#[test]
+fn a_verbatim_unc_source_keeps_its_leading_separators_and_a_drive_source_its_drive() {
+    assert_eq!(send_file_source(r"\\?\UNC\server\share\file.txt"), r"\\server\share\file.txt");
+    assert_eq!(send_file_source(r"\\?\unc\server\share\file.txt"), r"\\server\share\file.txt");
+    assert_eq!(send_file_source(r"\\?\C:\Users\me\file.txt"), r"C:\Users\me\file.txt");
+    assert_eq!(send_file_source(r"\\server\share\file.txt"), r"\\server\share\file.txt");
+    assert_eq!(send_file_source("/home/me/file.txt"), "/home/me/file.txt");
+    // A folder that merely starts with the letters is not a UNC path.
+    assert_eq!(send_file_source(r"\\?\UNCLE\file.txt"), r"UNCLE\file.txt");
 }
 
 #[test]

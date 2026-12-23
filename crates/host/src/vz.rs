@@ -37,11 +37,18 @@ pub(crate) fn spawn_with(
     let (notices, events) = mpsc::channel();
     let frame = Arc::new(Mutex::new(None));
     let slot = Arc::clone(&frame);
+    let refused = notices.clone();
     std::thread::spawn(move || read(input, &slot, &notices));
     // Apple's framework shares the clipboard itself, so paste and file
-    // commands have no line here and are dropped with their payloads.
+    // commands have no line here. One queued anyway is refused out
+    // loud, with its payload dropped, rather than dropped in silence
+    // after the console said it was on its way.
     std::thread::spawn(move || {
         for control in rx {
+            if let Some(reason) = payload_refusal(&control) {
+                let _ = refused.send(Notice::Error(reason.into()));
+                continue;
+            }
             if let Some(line) = line(control)
                 && writeln!(ours, "{line}").is_err()
             {
@@ -156,6 +163,28 @@ fn key_lines(key: &crate::GuestKey) -> String {
     let codes = key.codes().iter().filter_map(|code| crate::keys::mac_code(code));
     let down = codes.clone().map(|code| format!("key {code} 1\n"));
     down.chain(codes.rev().map(|code| format!("key {code} 0\n"))).collect()
+}
+
+/// Why a command carrying a payload has no line here, when it has
+/// none: the framework shares the clipboard itself and files reach
+/// this guest another way, so neither payload crosses this channel.
+/// Commands without a payload that this helper cannot take stay
+/// silent, as the console never offers them for this guest.
+fn payload_refusal(control: &Control) -> Option<&'static str> {
+    match control {
+        Control::Paste(_) => Some("This guest has no clipboard channel here, so the text was not sent"),
+        Control::SendFile { .. } => Some("Files cannot be sent to this guest through its console"),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_payload_with_no_line_here_is_refused_with_its_reason() {
+    assert!(payload_refusal(&Control::Paste(crate::Paste::manual("text".into()))).is_some());
+    let send = Control::SendFile { source: "/tmp/file".into(), folder: "/tmp".into() };
+    assert!(payload_refusal(&send).is_some());
+    assert!(payload_refusal(&Control::Pause).is_none());
+    assert!(payload_refusal(&Control::Motion(1, 1, 0)).is_none());
 }
 
 fn line(control: Control) -> Option<String> {

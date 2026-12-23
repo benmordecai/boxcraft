@@ -351,9 +351,14 @@ fn the_cable_and_a_file_copy_change_only_this_guests_settings() {
     let [Value::Text(setting)] = copied.as_slice() else { panic!() };
     assert!(setting.contains(r#"NAME="OverwriteExisting" TYPE="boolean"><VALUE>FALSE<"#), "{setting}");
     assert_eq!(hyper_v.methods().iter().filter(|m| *m == "ModifyResourceSettings").count(), 2);
-    // No clipboard channel here: a paste sends nothing and copies no file.
+    // No clipboard channel here: a paste sends nothing, copies no file
+    // and is refused with its reason, as a copy of a file that is gone
+    // is, instead of either being dropped after the console said it
+    // was on its way.
     let paste = Control::Paste(crate::Paste::manual("text".into()));
-    assert_eq!(act(&hyper_v, &vm, paste).unwrap(), Done::On(None));
+    assert!(act(&hyper_v, &vm, paste).unwrap_err().contains("no clipboard channel"));
+    let gone = Control::SendFile { source: "/no/such/file".into(), folder: r"C:\Users\me".into() };
+    assert!(act(&hyper_v, &vm, gone).unwrap_err().contains("Cannot read"));
 }
 
 #[test]

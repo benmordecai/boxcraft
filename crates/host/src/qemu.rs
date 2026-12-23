@@ -341,8 +341,15 @@ pub(crate) fn attach(
                     Shutdown => json!({"execute":"system_powerdown"}),
                     Reset => json!({"execute":"system_reset"}),
                     PowerOff => json!({"execute":"quit"}),
-                    // Files reach a QEMU guest through its agent socket, not this console.
-                    SendFile { .. } => continue,
+                    // Files reach a QEMU guest through its agent socket, not
+                    // this console. One queued here anyway is refused out
+                    // loud rather than dropped after the console said the
+                    // file was sending.
+                    SendFile { .. } => {
+                        let _ =
+                            events.send(Notice::Error("Files cannot be sent to this guest through its console".into()));
+                        continue;
+                    }
                     Paste(paste) => {
                         // The machine's choice is enforced here, not only by the client.
                         // An automatic send from before the console was hidden is

@@ -18,6 +18,10 @@ pub(crate) fn attach(child: &mut Child) -> Result<Console, String> {
     let (notices, events) = mpsc::channel();
     let frame = Arc::new(Mutex::new(None));
     let slot = Arc::clone(&frame);
+    // The writer reports a refused copy on the same channel the reader
+    // reports the guest on, so a copy the console said was sending is
+    // never dropped without a word.
+    let refused = notices.clone();
     std::thread::spawn(move || read(stdout, &slot, &notices));
     std::thread::spawn(move || {
         // Dropping the console ends this loop and closes stdin. The script then powers off
@@ -41,15 +45,24 @@ pub(crate) fn attach(child: &mut Child) -> Result<Console, String> {
                 // The script's copy line: the host file and the guest folder.
                 // Checked here as well as where it was queued, so this
                 // recipient never carries what the helper refuses; a
-                // refused copy is dropped, never written as a line.
-                Control::SendFile { source, folder } => {
-                    if super::check_send_file(&source, &folder).is_err() {
+                // refused copy is reported, never written as a line and
+                // never dropped in silence after the console said the
+                // file was sending.
+                Control::SendFile { source, folder } => match copy_line(&source, &folder) {
+                    Ok(line) => line,
+                    Err(e) => {
+                        let _ = refused.send(Notice::Error(e));
                         continue;
                     }
-                    format!("copy\t{source}\t{folder}")
+                },
+                // No clipboard channel here, and a paste queued anyway is
+                // refused out loud rather than dropped after the console
+                // said the text was offered.
+                Control::Paste(_) => {
+                    let _ = refused
+                        .send(Notice::Error("This guest has no clipboard channel, so the text was not sent".into()));
+                    continue;
                 }
-                // No clipboard channel here.
-                Control::Paste(_) => continue,
                 Control::Motion(..) | Control::Eject | Control::Resize(..) | Control::Monitor(_) => {
                     continue;
                 }
@@ -60,6 +73,30 @@ pub(crate) fn attach(child: &mut Child) -> Result<Console, String> {
         }
     });
     Ok(Console { tx, events, frame })
+}
+
+/// The script's copy line for one host file into one guest folder,
+/// checked the way the queue checked it: a file that has gone, grown or
+/// stopped being a regular file since it was queued, or a folder that
+/// is not absolute, is refused with the reason instead of copied.
+fn copy_line(source: &str, folder: &str) -> Result<String, String> {
+    super::check_send_file(source, folder)?;
+    Ok(format!("copy\t{source}\t{folder}"))
+}
+
+#[test]
+fn a_copy_the_recipient_refuses_is_refused_with_its_reason_not_dropped() {
+    // The file is gone by the time the recipient reaches the copy, or
+    // the folder was never absolute: either way the reason is what the
+    // console shows, in place of the sending line it already put up.
+    assert!(copy_line("/no/such/file", "/tmp").unwrap_err().contains("Cannot read"));
+    let dir = std::env::temp_dir();
+    let file = dir.join(format!("boxcraft-copy-line-{}", std::process::id()));
+    std::fs::write(&file, b"12345").unwrap();
+    let source = file.to_str().unwrap();
+    assert!(copy_line(source, "tmp").unwrap_err().contains("absolute guest folder"));
+    assert_eq!(copy_line(source, "/tmp").unwrap(), format!("copy\t{source}\t/tmp"));
+    let _ = std::fs::remove_file(&file);
 }
 
 /// The console's mask is left 1, middle 2, right 4, wheel up 8 and wheel down 16. Hyper-V

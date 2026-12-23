@@ -526,8 +526,11 @@ fn act(v2: &dyn Cim, vm: &Vm, control: Control) -> Result<Done, String> {
         }
         Control::Link(up) => cable(v2, vm, up),
         Control::SendFile { source, folder } => copy(v2, vm, &source, &folder),
-        // No clipboard channel here.
-        Control::Paste(_) => Ok(Done::On(None)),
+        // No clipboard channel here, and a paste queued anyway is
+        // refused out loud rather than dropped after the console said
+        // the text was offered. A refused copy above reports the same
+        // way, through the error this returns.
+        Control::Paste(_) => Err("This guest has no clipboard channel, so the text was not sent".into()),
         Control::Motion(..) | Control::Eject | Control::Resize(..) | Control::Monitor(_) | Control::Pointer(..) => {
             Ok(Done::On(None))
         }
