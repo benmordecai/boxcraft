@@ -51,6 +51,14 @@ pub(super) struct Running {
     traffic: (Option<bool>, Option<boxcraft_engine::TrafficCapture>, Option<Instant>),
     /// The last text the guest copied, kept until the user copies it to the host.
     guest_text: Option<String>,
+    /// The last clipboard text both sides are known to hold, so automatic sync does not
+    /// echo a transfer back where it came from.
+    host_seen: Option<String>,
+    /// When the host clipboard was last read for automatic sync to the guest.
+    clipboard_poll: Option<Instant>,
+    /// Whether the window held focus at the last update, to re-offer the host clipboard
+    /// when the user returns to the console.
+    was_focused: bool,
     // Requested guest size, when it last changed, and once sent whether a mismatch was reported.
     resize: Option<((u16, u16), Instant, Option<bool>)>,
     transfer: Option<(PathBuf, String)>,
@@ -182,6 +190,9 @@ impl Running {
             sending: None,
             typing: None,
             guest_text: None,
+            host_seen: None,
+            clipboard_poll: None,
+            was_focused: false,
             sync_time: false,
             monitor: None,
             #[cfg(target_os = "macos")]
@@ -314,11 +325,60 @@ impl Running {
                     }
                 }
                 Notice::Clipboard(text) => {
-                    self.info = format!(
-                        "The guest copied {} characters. Devices → Copy guest clipboard text to host.",
-                        text.chars().count()
-                    );
+                    // With the direction allowed and the console shown, the guest's copy
+                    // reaches the host clipboard at once. The Devices command stays as
+                    // the retry when the write fails or the console was not shown.
+                    if self.visible
+                        && self.session.clipboard().to_host
+                        && guest_text_to_write(self.host_seen.as_deref(), &text)
+                    {
+                        self.info = match host_clipboard().write_text(&text) {
+                            Ok(_) => {
+                                self.host_seen = Some(text.clone());
+                                format!(
+                                    "Copied {} characters from the guest to the host clipboard.",
+                                    text.chars().count()
+                                )
+                            }
+                            Err(e) => format!(
+                                "The guest copied {} characters. Cannot write the host clipboard ({e}). Devices → Copy guest clipboard text to host.",
+                                text.chars().count()
+                            ),
+                        };
+                    } else if guest_text_to_write(self.host_seen.as_deref(), &text) {
+                        self.info = format!(
+                            "The guest copied {} characters. Devices → Copy guest clipboard text to host.",
+                            text.chars().count()
+                        );
+                    }
                     self.guest_text = Some(text);
+                }
+            }
+        }
+        // Automatic clipboard sync to the guest, inlined so the console borrow and
+        // the sync state stay disjoint fields. The host clipboard is read a few
+        // times a second while the console is shown; a change goes to the guest,
+        // and returning focus re-offers the current text in case the guest
+        // clipboard moved on meanwhile. A read that fails, as an unfocused Wayland
+        // session can refuse, waits for the next poll or the focus return.
+        {
+            let focused = ctx.input(|i| i.focused);
+            let returned = focused && !self.was_focused;
+            self.was_focused = focused;
+            let due = returned || self.clipboard_poll.is_none_or(|read| read.elapsed() >= Duration::from_millis(400));
+            if self.visible && self.status == "Running" && self.session.clipboard().to_guest && due {
+                self.clipboard_poll = Some(Instant::now());
+                if let Ok(text) = host_clipboard().read_text() {
+                    let text = text.unwrap_or_default();
+                    if let Some(send) = host_text_to_send(self.host_seen.as_deref(), &text, returned) {
+                        let send = send.to_owned();
+                        // Remember the text before it is offered, so a refusal is
+                        // not reported on every poll. A different copy is retried.
+                        self.host_seen = Some(send.clone());
+                        if let Err(e) = console.send_clipboard(send) {
+                            self.info = e;
+                        }
+                    }
                 }
             }
         }
@@ -596,19 +656,26 @@ impl Running {
             Choice::Paste => {
                 let Some(console) = self.session.console() else { return };
                 self.info = match host_clipboard().read_text() {
-                    Ok(text) => match console.send_clipboard(text.unwrap_or_default()) {
-                        Ok(count) => format!(
-                            "Offered {count} characters to the guest clipboard. The guest receives them only while spice-vdagent runs."
-                        ),
-                        Err(e) => e,
-                    },
+                    Ok(text) => {
+                        let text = text.unwrap_or_default();
+                        match console.send_clipboard(text.clone()) {
+                            Ok(count) => {
+                                self.host_seen = Some(text);
+                                format!(
+                                    "Offered {count} characters to the guest clipboard. The guest receives them only while spice-vdagent runs."
+                                )
+                            }
+                            Err(e) => e,
+                        }
+                    }
                     Err(e) => format!("Cannot read the host clipboard ({e})"),
                 };
             }
             Choice::Copy => {
-                let Some(text) = &self.guest_text else { return };
-                self.info = match host_clipboard().write_text(text) {
+                let Some(text) = self.guest_text.clone() else { return };
+                self.info = match host_clipboard().write_text(&text) {
                     Ok(_) => {
+                        self.host_seen = Some(text.clone());
                         format!("Copied {} characters from the guest to the host clipboard.", text.chars().count())
                     }
                     Err(e) => format!("Cannot write the host clipboard ({e})"),
@@ -1147,9 +1214,33 @@ impl Running {
         }
     }
 }
-// The OS clipboard, opened only for an explicit Devices command. The framework's own clipboard cannot read.
+// The OS clipboard, opened for automatic sync and the explicit Devices commands. The framework's own clipboard cannot read.
 fn host_clipboard() -> craft_platform::clipboard::Clipboard {
     craft_platform::clipboard::Clipboard::new(craft_platform::clipboard::SystemClipboard::new())
+}
+
+/// The host text automatic sync should offer the guest: new text, or the current
+/// text again when focus returns to the console. Empty text never clears the guest.
+fn host_text_to_send<'a>(seen: Option<&str>, text: &'a str, returned: bool) -> Option<&'a str> {
+    (!text.is_empty() && (returned || seen != Some(text))).then_some(text)
+}
+
+/// Whether a guest copy should be written to the host clipboard. Text the host
+/// already holds is the echo of a transfer, not a new copy.
+fn guest_text_to_write(seen: Option<&str>, text: &str) -> bool {
+    seen != Some(text)
+}
+
+#[test]
+fn automatic_clipboard_sync_does_not_echo() {
+    assert_eq!(host_text_to_send(None, "hello", false), Some("hello"));
+    assert_eq!(host_text_to_send(Some("hello"), "hello", false), None);
+    assert_eq!(host_text_to_send(Some("hello"), "hello", true), Some("hello"));
+    assert_eq!(host_text_to_send(Some("hello"), "world", false), Some("world"));
+    assert_eq!(host_text_to_send(None, "", true), None);
+    assert!(guest_text_to_write(None, "hello"));
+    assert!(!guest_text_to_write(Some("hello"), "hello"));
+    assert!(guest_text_to_write(Some("hello"), "world"));
 }
 
 // Use the image rectangle, excluding letterboxing. Clamp drags that end outside the guest.
