@@ -58,6 +58,13 @@ pub struct Console {
     pub(crate) frame: Arc<Mutex<Option<Frame>>>,
     pub(crate) paste: Arc<Mutex<Option<String>>>,
 }
+
+/// Whether host text is longer than [`Console::send_clipboard`] accepts. Automatic sync
+/// asks first, so a refusal is told apart from a queue that could not take the text.
+pub fn clipboard_text_too_large(text: &str) -> bool {
+    text.len() > boxcraft_model::Clipboard::MAX_BYTES
+}
+
 impl Console {
     pub fn send(&self, cmd: Control) -> Result<(), String> {
         self.tx.try_send(cmd).map_err(|e| e.to_string())
@@ -68,7 +75,7 @@ impl Console {
         if text.is_empty() {
             return Err("The host clipboard has no text".into());
         }
-        if text.len() > boxcraft_model::Clipboard::MAX_BYTES {
+        if clipboard_text_too_large(&text) {
             return Err("The host clipboard text is larger than 64 KiB and was not sent".into());
         }
         let count = text.chars().count();

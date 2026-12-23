@@ -85,9 +85,10 @@ pub use boxcraft_host::gpu_partition;
 pub use boxcraft_host::{
     Activity, Console, Control, Device, Frame, GpuReadiness, GuestExec, GuestInfo, GuestKey, Host, LiveSession,
     NO_GUEST_AGENT, NOT_CHECKED_ON_HARDWARE, Notice, Passthrough, Readiness3d, RenderNode, SetupStep, Status,
-    boot_desktop, boot_emulated, boot_with_devices, check_vm_creation, compatibility, devices, emulates, find_qemu,
-    gpu_readiness, hypervisor_qemu, live_compatibility, nested_virtualization, open_hypervisor_setup, readiness_3d,
-    renderer, secure_boot_available, secure_boot_microsoft, swtpm, tpm_available, tpm_for, tpm_offered, typed_keys,
+    boot_desktop, boot_emulated, boot_with_devices, check_vm_creation, clipboard_text_too_large, compatibility,
+    devices, emulates, find_qemu, gpu_readiness, hypervisor_qemu, live_compatibility, nested_virtualization,
+    open_hypervisor_setup, readiness_3d, renderer, secure_boot_available, secure_boot_microsoft, swtpm, tpm_available,
+    tpm_for, tpm_offered, typed_keys,
 };
 pub use boxcraft_host::{CAPTURE_LIMIT, TrafficCapture};
 pub use boxcraft_host::{Memory as HostMemory, cpu_count as host_cpu_count, memory as host_memory};

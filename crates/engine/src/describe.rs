@@ -187,6 +187,17 @@ impl Setting {
     }
 }
 
+/// What the automatic-sync choice does for this machine. Apple's framework shares by
+/// itself when both directions are allowed and ignores the choice, so saying text then
+/// moves only with the Devices commands would be wrong for an Apple-managed disk.
+fn automatic_clipboard_about(apple_managed: bool) -> &'static str {
+    if apple_managed {
+        "Apple's framework keeps the two clipboards in step by itself when both directions above are allowed, whatever this says. With one direction allowed it shares nothing."
+    } else {
+        "Whether the console keeps the two clipboards in step by itself, in each direction allowed above. Off, text moves only with the console's Devices commands."
+    }
+}
+
 fn on(value: bool) -> String {
     if value { "On" } else { "Off" }.into()
 }
@@ -288,7 +299,7 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             "config.clipboard.automatic",
             "Automatic clipboard sync",
             on(c.clipboard.automatic),
-            "Whether the console keeps the two clipboards in step by itself, in each direction allowed above. Off, text moves only with the console's Devices commands.",
+            automatic_clipboard_about(cfg!(target_os = "macos") && runner == Runner::Native),
             General,
             false,
         ),
@@ -726,6 +737,20 @@ mod tests {
             assert_eq!(here(&machine(json!({"network": "internal"})), Runner::Qemu, "config.network"), Here::Refused);
         }
         assert!(Here::Refused.note().is_some() && Here::Instead("x").note().is_some() && Here::Used.note().is_none());
+    }
+
+    #[test]
+    fn automatic_clipboard_sync_is_described_as_apples_framework_ignoring_it() {
+        // A QEMU disk keeps the manual-only explanation; an Apple-managed disk does not,
+        // because the framework shares automatically there whatever the choice says.
+        assert!(automatic_clipboard_about(false).contains("Devices commands"));
+        let apple = automatic_clipboard_about(true);
+        assert!(apple.contains("whatever this says") && !apple.contains("Devices commands"), "{apple}");
+        // The row itself carries that explanation, for the configuration page and
+        // `config --explain` alike.
+        let rows = describe_for(&machine(json!({})), Runner::Native);
+        let row = rows.iter().find(|row| row.key == "config.clipboard.automatic").unwrap();
+        assert_eq!(row.about, automatic_clipboard_about(cfg!(target_os = "macos")));
     }
 
     #[test]

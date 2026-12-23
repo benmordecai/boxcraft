@@ -51,9 +51,12 @@ pub(super) struct Running {
     traffic: (Option<bool>, Option<boxcraft_engine::TrafficCapture>, Option<Instant>),
     /// The last text the guest copied, kept until the user copies it to the host.
     guest_text: Option<String>,
-    /// The last clipboard text both sides are known to hold, so automatic sync does not
-    /// echo a transfer back where it came from.
-    host_seen: Option<String>,
+    /// What automatic clipboard sync has shared, refused and failed to offer.
+    sync: ClipboardSync,
+    /// A host clipboard read running off the UI thread, and whether focus returned
+    /// while it ran, so the next read re-offers the current text.
+    clipboard_read: Option<mpsc::Receiver<ClipboardRead>>,
+    clipboard_returned: bool,
     /// When the host clipboard was last read for automatic sync to the guest.
     clipboard_poll: Option<Instant>,
     /// Whether the window held focus at the last update, to re-offer the host clipboard
@@ -190,7 +193,9 @@ impl Running {
             sending: None,
             typing: None,
             guest_text: None,
-            host_seen: None,
+            sync: ClipboardSync::default(),
+            clipboard_read: None,
+            clipboard_returned: false,
             clipboard_poll: None,
             was_focused: false,
             sync_time: false,
@@ -328,29 +333,31 @@ impl Running {
                     // For a machine that chose automatic sync, with this direction allowed
                     // and the console shown, the guest's copy reaches the host clipboard at
                     // once. Otherwise the Devices command is how it crosses, and it stays
-                    // as the retry when the write fails or the console was not shown.
-                    if self.visible
-                        && self.session.clipboard().syncs_to_host()
-                        && guest_text_to_write(self.host_seen.as_deref(), &text)
-                    {
-                        self.info = match host_clipboard().write_text(&text) {
-                            Ok(_) => {
-                                self.host_seen = Some(text.clone());
-                                format!(
-                                    "Copied {} characters from the guest to the host clipboard.",
+                    // as the retry when the write fails or the console was not shown. The
+                    // echo of text just offered to the guest is neither: the host already
+                    // holds it. A later copy of the same text is a fresh copy, because the
+                    // host clipboard may have moved on since it was last shared.
+                    if self.sync.guest_notice(&text) {
+                        if self.visible && self.session.clipboard().syncs_to_host() {
+                            self.info = match host_clipboard().write_text(&text) {
+                                Ok(_) => {
+                                    self.sync.wrote_to_host(text.clone());
+                                    format!(
+                                        "Copied {} characters from the guest to the host clipboard.",
+                                        text.chars().count()
+                                    )
+                                }
+                                Err(e) => format!(
+                                    "The guest copied {} characters. Cannot write the host clipboard ({e}). Devices → Copy guest clipboard text to host.",
                                     text.chars().count()
-                                )
-                            }
-                            Err(e) => format!(
-                                "The guest copied {} characters. Cannot write the host clipboard ({e}). Devices → Copy guest clipboard text to host.",
+                                ),
+                            };
+                        } else {
+                            self.info = format!(
+                                "The guest copied {} characters. Devices → Copy guest clipboard text to host.",
                                 text.chars().count()
-                            ),
-                        };
-                    } else if guest_text_to_write(self.host_seen.as_deref(), &text) {
-                        self.info = format!(
-                            "The guest copied {} characters. Devices → Copy guest clipboard text to host.",
-                            text.chars().count()
-                        );
+                            );
+                        }
                     }
                     self.guest_text = Some(text);
                 }
@@ -361,26 +368,88 @@ impl Running {
         // times a second while the console is shown; a change goes to the guest,
         // and returning focus re-offers the current text in case the guest
         // clipboard moved on meanwhile. A read that fails, as an unfocused Wayland
-        // session can refuse, waits for the next poll or the focus return.
+        // session can refuse, waits for the next poll or the focus return. The read
+        // itself runs on a worker: a clipboard owner that does not answer can hold a
+        // synchronous read for seconds, and the console must not stall with it. One
+        // read is pending at a time, and its result is applied to this session only.
         {
             let focused = ctx.input(|i| i.focused);
-            let returned = focused && !self.was_focused;
+            if focused && !self.was_focused {
+                self.clipboard_returned = true;
+            }
             self.was_focused = focused;
-            let due = returned || self.clipboard_poll.is_none_or(|read| read.elapsed() >= Duration::from_millis(400));
-            if self.visible && self.status == "Running" && self.session.clipboard().syncs_to_guest() && due {
+            let finished = match self.clipboard_read.as_ref().map(|read| read.try_recv()) {
+                Some(Ok(read)) => Some(read),
+                Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                    self.clipboard_read = None;
+                    None
+                }
+                _ => None,
+            };
+            if let Some(read) = finished {
+                self.clipboard_read = None;
                 self.clipboard_poll = Some(Instant::now());
-                if let Ok(text) = host_clipboard().read_text() {
-                    let text = text.unwrap_or_default();
-                    if let Some(send) = host_text_to_send(self.host_seen.as_deref(), &text, returned) {
-                        let send = send.to_owned();
-                        // Remember the text before it is offered, so a refusal is
-                        // not reported on every poll. A different copy is retried.
-                        self.host_seen = Some(send.clone());
-                        if let Err(e) = console.send_clipboard(send) {
+                // A read that started before the last transfer may hold the host
+                // clipboard as it was then. It is dropped, not offered over it.
+                let applied = self.visible
+                    && self.status == "Running"
+                    && self.session.clipboard().syncs_to_guest()
+                    && read.generation == self.sync.generation;
+                if !applied || read.text.is_none() {
+                    // The focus return that asked for this read still gets its
+                    // re-offer from the next one.
+                    self.clipboard_returned |= read.returned;
+                }
+                if applied
+                    && let Some(text) = read.text
+                    && let Some(send) = self.sync.host_offer(&text, read.returned)
+                {
+                    if boxcraft_engine::clipboard_text_too_large(&send) {
+                        // Refused before the queue, so the same text is not offered
+                        // again until the clipboard changes. The refusal message is
+                        // the one send_clipboard gives, from the one place that knows it.
+                        if let Err(e) = console.send_clipboard(send.clone()) {
                             self.info = e;
+                        }
+                        self.sync.offer_refused(send);
+                    } else {
+                        match console.send_clipboard(send.clone()) {
+                            // Marked shared only once the queue has taken it. A queue
+                            // that could not is retried on the next poll, and reported
+                            // once for that text rather than on every poll.
+                            Ok(_) => self.sync.offered(send),
+                            Err(e) => {
+                                if self.sync.offer_failed(send) {
+                                    self.info = e;
+                                }
+                            }
                         }
                     }
                 }
+            }
+            // Reads are spaced even after a focus return, so a clipboard that
+            // refuses every read is asked a few times a second, not in a spin.
+            let due = self.clipboard_poll.is_none_or(|read| read.elapsed() >= Duration::from_millis(400));
+            if self.visible
+                && self.status == "Running"
+                && self.session.clipboard().syncs_to_guest()
+                && due
+                && self.clipboard_read.is_none()
+            {
+                self.clipboard_poll = Some(Instant::now());
+                let returned = std::mem::take(&mut self.clipboard_returned);
+                let generation = self.sync.generation;
+                let (sender, read) = mpsc::channel();
+                let wake = ctx.clone();
+                std::thread::spawn(move || {
+                    let text = match host_clipboard().read_text() {
+                        Ok(text) => Some(text.unwrap_or_default()),
+                        Err(_) => None,
+                    };
+                    let _ = sender.send(ClipboardRead { returned, generation, text });
+                    wake.request_repaint();
+                });
+                self.clipboard_read = Some(read);
             }
         }
         if let Some(done) = &self.sending {
@@ -661,7 +730,7 @@ impl Running {
                         let text = text.unwrap_or_default();
                         match console.send_clipboard(text.clone()) {
                             Ok(count) => {
-                                self.host_seen = Some(text);
+                                self.sync.offered(text);
                                 format!(
                                     "Offered {count} characters to the guest clipboard. The guest receives them only while spice-vdagent runs."
                                 )
@@ -676,7 +745,7 @@ impl Running {
                 let Some(text) = self.guest_text.clone() else { return };
                 self.info = match host_clipboard().write_text(&text) {
                     Ok(_) => {
-                        self.host_seen = Some(text.clone());
+                        self.sync.wrote_to_host(text.clone());
                         format!("Copied {} characters from the guest to the host clipboard.", text.chars().count())
                     }
                     Err(e) => format!("Cannot write the host clipboard ({e})"),
@@ -1220,28 +1289,152 @@ fn host_clipboard() -> craft_platform::clipboard::Clipboard {
     craft_platform::clipboard::Clipboard::new(craft_platform::clipboard::SystemClipboard::new())
 }
 
-/// The host text automatic sync should offer the guest: new text, or the current
-/// text again when focus returns to the console. Empty text never clears the guest.
-fn host_text_to_send<'a>(seen: Option<&str>, text: &'a str, returned: bool) -> Option<&'a str> {
-    (!text.is_empty() && (returned || seen != Some(text))).then_some(text)
+/// One host clipboard read, done on a worker. `text` is None when the read failed,
+/// and empty when the clipboard holds no text. `returned` says focus had come back
+/// to the console when the read was asked for, so the current text is re-offered.
+struct ClipboardRead {
+    returned: bool,
+    /// The sync generation when the read was asked for. A transfer since then
+    /// makes the result stale.
+    generation: u64,
+    text: Option<String>,
 }
 
-/// Whether a guest copy should be written to the host clipboard. Text the host
-/// already holds is the echo of a transfer, not a new copy.
-fn guest_text_to_write(seen: Option<&str>, text: &str) -> bool {
-    seen != Some(text)
+/// What automatic clipboard sync remembers between transfers. The last shared text
+/// alone cannot say what the host clipboard holds now, so it never suppresses a
+/// guest copy: only the echo of text just offered to the guest is suppressed, and
+/// only while that echo is still expected.
+#[derive(Default)]
+struct ClipboardSync {
+    /// The last text the queue accepted for the guest, or the host clipboard was
+    /// written with, so a poll does not offer it again until focus returns.
+    seen: Option<String>,
+    /// Text offered to the guest whose report back is still expected, and when.
+    echo: Option<(String, Instant)>,
+    /// Text refused as too large, not offered again until the clipboard changes.
+    refused: Option<String>,
+    /// Text the queue could not take and already reported, retried without
+    /// reporting it again on every poll.
+    failed: Option<String>,
+    /// Counted up on every transfer, so a host read that started before one is
+    /// known stale when it finishes.
+    generation: u64,
+}
+
+impl ClipboardSync {
+    /// Whether a guest copy notice is a fresh copy to act on. The guest reporting
+    /// back text just offered to it is the echo of that offer, once. The same text
+    /// copied later, or after the echo was expected and never came, is fresh: the
+    /// host clipboard may hold something else by then.
+    fn guest_notice(&mut self, text: &str) -> bool {
+        self.guest_notice_at(text, Instant::now())
+    }
+
+    fn guest_notice_at(&mut self, text: &str, now: Instant) -> bool {
+        let echo = self
+            .echo
+            .as_ref()
+            .is_some_and(|(offered, at)| offered == text && now.duration_since(*at) <= Duration::from_secs(5));
+        if echo {
+            self.echo = None;
+        }
+        !echo
+    }
+
+    /// The host text to offer the guest: new text, or the current text again when
+    /// focus returns to the console. Empty text never clears the guest, and refused
+    /// text is not offered again, focus return or not, until the clipboard changes.
+    fn host_offer(&mut self, text: &str, returned: bool) -> Option<String> {
+        if self.refused.as_deref() != Some(text) {
+            self.refused = None;
+        }
+        if self.failed.as_deref() != Some(text) {
+            self.failed = None;
+        }
+        (!text.is_empty() && self.refused.is_none() && (returned || self.seen.as_deref() != Some(text)))
+            .then(|| text.to_owned())
+    }
+
+    /// The queue took the text for the guest. Its report back is the echo to expect.
+    fn offered(&mut self, text: String) {
+        self.generation += 1;
+        self.seen = Some(text.clone());
+        self.echo = Some((text, Instant::now()));
+        self.failed = None;
+    }
+
+    /// The text was refused before the queue, as too large.
+    fn offer_refused(&mut self, text: String) {
+        self.refused = Some(text);
+    }
+
+    /// The queue could not take the text. True when this failure is the first for
+    /// the text and is worth reporting; the text stays unseen, so the next poll
+    /// offers it again.
+    fn offer_failed(&mut self, text: String) -> bool {
+        let first = self.failed.as_deref() != Some(&text);
+        self.failed = Some(text);
+        first
+    }
+
+    /// The host clipboard now holds the guest's text. No echo is expected: the
+    /// guest already has it.
+    fn wrote_to_host(&mut self, text: String) {
+        self.generation += 1;
+        self.seen = Some(text);
+        self.echo = None;
+    }
 }
 
 #[test]
-fn automatic_clipboard_sync_does_not_echo() {
-    assert_eq!(host_text_to_send(None, "hello", false), Some("hello"));
-    assert_eq!(host_text_to_send(Some("hello"), "hello", false), None);
-    assert_eq!(host_text_to_send(Some("hello"), "hello", true), Some("hello"));
-    assert_eq!(host_text_to_send(Some("hello"), "world", false), Some("world"));
-    assert_eq!(host_text_to_send(None, "", true), None);
-    assert!(guest_text_to_write(None, "hello"));
-    assert!(!guest_text_to_write(Some("hello"), "hello"));
-    assert!(guest_text_to_write(Some("hello"), "world"));
+fn automatic_clipboard_sync_does_not_echo_or_suppress_a_fresh_copy() {
+    let mut sync = ClipboardSync::default();
+    // Host text is offered once, again when focus returns, and never while empty.
+    assert_eq!(sync.host_offer("hello", false).as_deref(), Some("hello"));
+    sync.offered("hello".into());
+    assert_eq!(sync.host_offer("hello", false), None);
+    assert_eq!(sync.host_offer("hello", true).as_deref(), Some("hello"));
+    assert_eq!(sync.host_offer("", true), None);
+    // The guest reporting the offered text back is the echo, once. Copying the
+    // same text again is a fresh copy.
+    assert!(!sync.guest_notice("hello"));
+    assert!(sync.guest_notice("hello"));
+    // A guest copy written to the host does not suppress the same text copied
+    // again later, whatever the host clipboard held meanwhile.
+    sync.wrote_to_host("copied".into());
+    assert!(sync.guest_notice("other"));
+    assert!(sync.guest_notice("copied"));
+    // Every transfer moves the generation, so a host read from before it is stale.
+    let generation = sync.generation;
+    sync.wrote_to_host("newer".into());
+    assert!(sync.generation > generation);
+    // An echo that never came stops being expected.
+    sync.offered("stale".into());
+    let later = Instant::now() + Duration::from_secs(6);
+    assert!(sync.guest_notice_at("stale", later));
+}
+
+#[test]
+fn a_refused_or_failed_offer_is_retried_only_as_it_should_be() {
+    let mut sync = ClipboardSync::default();
+    // Oversized text is refused once and not re-offered on a focus return, until
+    // the clipboard changes; then the same text is refused again, with its message.
+    assert_eq!(sync.host_offer("huge", false).as_deref(), Some("huge"));
+    sync.offer_refused("huge".into());
+    assert_eq!(sync.host_offer("huge", false), None);
+    assert_eq!(sync.host_offer("huge", true), None);
+    assert_eq!(sync.host_offer("small", false).as_deref(), Some("small"));
+    sync.offered("small".into());
+    assert_eq!(sync.host_offer("huge", true).as_deref(), Some("huge"));
+    // A queue that could not take the text leaves it unseen, so the next poll
+    // offers it again, and the failure is reported once for that text.
+    assert_eq!(sync.host_offer("queued", false).as_deref(), Some("queued"));
+    assert!(sync.offer_failed("queued".into()));
+    assert_eq!(sync.host_offer("queued", false).as_deref(), Some("queued"));
+    assert!(!sync.offer_failed("queued".into()));
+    sync.offered("queued".into());
+    assert_eq!(sync.host_offer("queued", false), None);
+    assert_eq!(sync.host_offer("queued", true).as_deref(), Some("queued"));
 }
 
 // Use the image rectangle, excluding letterboxing. Clamp drags that end outside the guest.

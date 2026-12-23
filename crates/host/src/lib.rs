@@ -16,7 +16,7 @@ mod keys;
 mod live;
 mod macos;
 pub mod pointer;
-pub use console::{Console, Control, Frame, Notice};
+pub use console::{Console, Control, Frame, Notice, clipboard_text_too_large};
 pub use devices::{
     Device, Gpu, GpuReadiness, GroupMember, HostSetup, NOT_CHECKED_ON_HARDWARE, Passthrough, SetupStep, devices,
     gpu_readiness,

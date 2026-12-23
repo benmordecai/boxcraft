@@ -247,17 +247,36 @@ impl Architecture {
 /// directions allow the console's Devices commands. Keeping the two clipboards in step
 /// automatically is a further choice of its own, off until chosen, so a machine saved before
 /// it existed keeps the manual behaviour. Nothing is shared unless the guest runs spice-vdagent.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Clipboard {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub to_guest: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub to_host: bool,
     /// Keep the host and guest clipboards in step automatically while the console is shown,
-    /// in each direction allowed above. Left out while off.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// in each direction allowed above. Written only with a direction it can act in: on its
+    /// own it shares nothing, and leaving it out keeps the library readable by builds that
+    /// predate the choice.
+    #[serde(default)]
     pub automatic: bool,
+}
+
+impl Serialize for Clipboard {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        if self.to_guest {
+            map.serialize_entry("to_guest", &true)?;
+        }
+        if self.to_host {
+            map.serialize_entry("to_host", &true)?;
+        }
+        if self.automatic && !self.is_off() {
+            map.serialize_entry("automatic", &true)?;
+        }
+        map.end()
+    }
 }
 
 impl Clipboard {
@@ -269,9 +288,10 @@ impl Clipboard {
         !(self.to_guest || self.to_host)
     }
 
-    /// Nothing is chosen, so the definition leaves the clipboard out altogether.
+    /// No direction is allowed, so the definition leaves the clipboard out altogether.
+    /// Automatic sync alone shares nothing and is not kept.
     pub fn is_default(&self) -> bool {
-        *self == Self::default()
+        self.is_off()
     }
 
     /// Apple's framework shares in both directions or not at all, so a Mac shares only when both are allowed.
@@ -311,12 +331,18 @@ fn automatic_clipboard_sync_is_off_until_chosen_and_each_direction_still_gates_i
             assert_eq!(clipboard.is_off(), !(to_guest || to_host));
         }
     }
-    // The choice is kept as saved, even with no direction allowed yet, and an untouched
-    // machine writes no clipboard member at all.
-    let config = Definition { clipboard: Clipboard { automatic: true, ..Default::default() }, ..Default::default() };
+    // The choice is kept as saved with a direction it can act in. On its own it shares
+    // nothing, so it is left out and a build that predates it still reads the library;
+    // an untouched machine writes no clipboard member at all either.
+    let config = Definition {
+        clipboard: Clipboard { to_host: true, automatic: true, ..Default::default() },
+        ..Default::default()
+    };
     let written = serde_json::to_string(&config).unwrap();
-    assert!(written.contains(r#""clipboard":{"automatic":true}"#), "{written}");
+    assert!(written.contains(r#""clipboard":{"to_host":true,"automatic":true}"#), "{written}");
     assert_eq!(serde_json::from_str::<Definition>(&written).unwrap(), config);
+    let alone = Definition { clipboard: Clipboard { automatic: true, ..Default::default() }, ..Default::default() };
+    assert!(!serde_json::to_string(&alone).unwrap().contains("clipboard"));
     assert!(!serde_json::to_string(&Definition::default()).unwrap().contains("clipboard"));
 }
 
