@@ -178,7 +178,7 @@ engines. See [Status](#status) for host-specific capabilities and the remaining 
 - **Guest integration, off until you turn it on.** On Linux a disk guest can mount host folders
   with a printed command, exchange clipboard text in the directions you allow, receive a file
   dropped on its console, play sound through the host, write its serial port to a log or a private
-  socket, and have a TPM 2.0 device. A UEFI guest can use the Secure Boot firmware your
+  socket that the console shows as a text terminal, and have a TPM 2.0 device. A UEFI guest can use the Secure Boot firmware your
   distribution installs, which enforces signatures only when it comes with keys enrolled.
   Clipboard text needs spice-vdagent in the guest and file
   transfer needs qemu-guest-agent. Guided setup installs the agent; for other guests BoxCraft

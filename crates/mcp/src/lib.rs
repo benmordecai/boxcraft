@@ -350,7 +350,7 @@ impl LibraryTools {
                 let guest_path = args["guest_path"].as_str().ok_or("Missing guest_path")?;
                 json!({"bytes":open()?.fetch_file(id, guest_path, &destination)?, "file":destination})
             }
-            "send_key" | "type_text" | "click" | "drag" | "scroll" if !self.allow_input() => {
+            "send_key" | "type_text" | "serial_send" | "click" | "drag" | "scroll" if !self.allow_input() => {
                 return Err("Guest input is disabled".into());
             }
             "send_key" => {
@@ -363,6 +363,27 @@ impl LibraryTools {
                 let id = id()?;
                 let typed = open()?.type_text(id, args["text"].as_str().ok_or("Missing text")?)?;
                 json!({"id":id,"typed":typed})
+            }
+            "serial_send" => {
+                let id = id()?;
+                let mut text = args["text"].as_str().ok_or("Missing text")?.to_owned();
+                if args["enter"] == true {
+                    text.push('\r');
+                }
+                let wait = match &args["wait_ms"] {
+                    Value::Null => 1000,
+                    value => {
+                        value.as_u64().filter(|ms| *ms <= 10_000).ok_or("wait_ms is a whole number from 0 to 10000")?
+                    }
+                };
+                // Without the capture grant the guest's answer is not read back.
+                let wait = if self.allow_capture { wait } else { 0 };
+                let lines = open()?.serial_send(id, &text, std::time::Duration::from_millis(wait))?;
+                if self.allow_capture {
+                    json!({"id":id,"sent":text.len(),"lines":lines})
+                } else {
+                    json!({"id":id,"sent":text.len()})
+                }
             }
             "click" => {
                 let id = id()?;

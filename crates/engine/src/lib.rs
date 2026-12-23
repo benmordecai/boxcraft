@@ -43,6 +43,8 @@ pub use snaptree::{CurrentState, SnapshotNode, SnapshotRow, SnapshotTree, snapsh
 mod startable;
 mod storage;
 mod support;
+pub mod terminal;
+pub use terminal::SerialTerminal;
 mod wait;
 pub use wait::{DisplayWait, DisplayWaited, MAX_DISPLAY_QUIET, MAX_DISPLAY_WAIT, default_display_threshold};
 pub mod third_party;
@@ -99,9 +101,9 @@ pub use boxcraft_io::osinfo;
 pub use boxcraft_io::{Appliance, Declared, inspect};
 use boxcraft_model::Library;
 pub use boxcraft_model::{
-    Architecture, Clipboard, Clock, CpuModel, Definition, DiskController, DisplayAdapter, Firmware, Machine, MachineId,
-    Network, NetworkCard, Processor, SecureBoot, Serial, Sort, agent_by_default, balloon_floor_mib, time_label,
-    utc_label,
+    Architecture, Clipboard, Clock, CpuModel, Definition, DiskController, DisplayAdapter, Firmware, GuestReset,
+    Machine, MachineId, Network, NetworkCard, Processor, SecureBoot, Serial, Sort, agent_by_default, balloon_floor_mib,
+    time_label, utc_label,
 };
 
 /// A Unix time in this computer's time zone with its offset, for the desktop. Stored times, names

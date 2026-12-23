@@ -85,6 +85,7 @@ choices!(Firmware, Auto, Auto => "Auto", Bios => "BIOS", Uefi => "UEFI");
 // Virgl gives the guest OpenGL through the host's GPU, and Venus adds Vulkan. Both are QEMU guests on Linux only.
 choices!(DisplayAdapter, Auto, Auto => "Automatic", Vga => "Standard VGA", Virtio => "VirtIO", Virgl => "VirtIO 3D (OpenGL)", Venus => "VirtIO 3D (OpenGL and Vulkan)");
 choices!(CpuModel, Host, Host => "Host passthrough", Baseline => "Baseline (Nehalem)");
+choices!(GuestReset, Restart, Restart => "Restart", Shutdown => "Power off" | "power-off");
 choices!(Serial, Off, Off => "Off", Log => "Log file", Socket => "Socket");
 // Capable: a Secure Boot firmware build with no keys enrolled, which checks no signatures.
 // Enforcing: the same with the keys the host's variables template has enrolled.
@@ -99,8 +100,9 @@ impl SecureBoot {
 choices!(Clock, Utc, Utc => "UTC", Local => "Host local time");
 // The network card of a QEMU guest. Systems older than about 2001 have no driver for the e1000.
 choices!(NetworkCard, E1000, E1000 => "Intel e1000", Pcnet => "AMD PCnet");
-// Where a 64-bit QEMU guest finds its disk and CD. A 32-bit guest always has IDE.
-choices!(DiskController, Sata, Sata => "SATA", Ide => "IDE");
+// Where a 64-bit QEMU guest finds its disks. A 32-bit guest always has IDE. The CD stays on SATA with
+// VirtIO block and NVMe, whose labels are also what the Arm board's guests get.
+choices!(DiskController, Sata, Sata => "SATA", Ide => "IDE", Virtio => "VirtIO block", Nvme => "NVMe");
 // "Added" keeps the order machines were saved in, so an untouched list looks as it always did.
 choices!(Sort, Added, Added => "Date added", Name => "Name", Started => "Last started");
 // The names people read in the desktop and the docs, and the usual ones elsewhere, also select an architecture.
@@ -433,6 +435,9 @@ pub struct Definition {
     /// Closing the desktop window leaves this guest running without asking. Left out while off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_running_on_close: bool,
+    /// What a QEMU disk guest does when it requests a reboot. Omitted for the default restart.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub guest_reset: GuestReset,
     /// The network card of a QEMU guest. Left out while e1000.
     #[serde(default, skip_serializing_if = "is_default")]
     pub network_card: NetworkCard,
@@ -442,6 +447,10 @@ pub struct Definition {
     /// Whether a QEMU disk guest has the guest agent channel. Left out to follow the guest label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_agent: Option<bool>,
+    /// A VirtIO random number generator fed from the host's /dev/urandom on a QEMU disk boot. A new machine
+    /// has it, while one saved without it stays without, so its devices and any saved state keep fitting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rng: bool,
     /// A partition of this computer's GPU for a Windows guest on a Windows host's Hyper-V. Left out while off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gpu_partition: bool,
@@ -506,9 +515,11 @@ impl Default for Definition {
             autostart: false,
             clock: Clock::default(),
             keep_running_on_close: false,
+            guest_reset: GuestReset::Restart,
             network_card: NetworkCard::default(),
             disk_controller: DiskController::default(),
             guest_agent: None,
+            rng: true,
             gpu_partition: false,
         }
     }
@@ -552,7 +563,7 @@ pub enum Invalid {
     #[error("Name a bridge of at most 100 characters, without line breaks or control characters")]
     Bridge,
     #[error(
-        "Secure Boot needs UEFI firmware and a 64-bit machine on the SATA disk controller. Choose UEFI, or turn Secure Boot off."
+        "Secure Boot needs UEFI firmware and a 64-bit machine on a disk controller other than IDE. Choose UEFI, or turn Secure Boot off."
     )]
     SecureBoot,
     #[error("{0}")]

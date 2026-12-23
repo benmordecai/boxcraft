@@ -34,6 +34,8 @@ pub(super) struct Options {
     pub hold_pointer: Option<(bool, bool)>,
     /// The guest monitor being shown, counted from 0, when the session has more than one.
     pub monitor: Option<usize>,
+    /// Whether the serial terminal shows instead of the display, for a guest whose serial port is a socket.
+    pub terminal: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +48,9 @@ pub(super) enum Command {
     FullScreen,
     /// Switch to the other guest monitor. Offered in the toolbar of a session with two.
     Monitor,
+    /// Switch between the guest's display and a text terminal on its serial port. Offered for a disk
+    /// guest whose serial port is a socket.
+    Terminal,
     Shutdown,
     /// Save the guest's memory to its folder and stop it. Offered in the Console menu of a disk guest.
     Suspend,
@@ -54,9 +59,10 @@ pub(super) enum Command {
 }
 
 use Command::*;
-const TOOLBAR: &[Command] = &[Pause, SecureAttention, Screenshot, FullScreen, Monitor, Shutdown, Reset, PowerOff];
+const TOOLBAR: &[Command] =
+    &[Pause, SecureAttention, Screenshot, FullScreen, Monitor, Terminal, Shutdown, Reset, PowerOff];
 pub(super) const MENU: &[Command] =
-    &[Manager, Capture, Pause, SecureAttention, Screenshot, FullScreen, Shutdown, Suspend, Reset, PowerOff];
+    &[Manager, Capture, Pause, SecureAttention, Screenshot, FullScreen, Terminal, Shutdown, Suspend, Reset, PowerOff];
 
 impl Command {
     pub(super) fn label(self, options: Options) -> &'static str {
@@ -71,6 +77,8 @@ impl Command {
             FullScreen => "Full screen",
             Monitor if options.monitor == Some(1) => "Show monitor 1",
             Monitor => "Show monitor 2",
+            Terminal if options.terminal == Some(true) => "Show display",
+            Terminal => "Serial terminal",
             Shutdown => "Shut down",
             Suspend => "Suspend",
             // These two ask before they act, as the same items of the Machine menu do.
@@ -88,6 +96,7 @@ impl Command {
             _ if options.blocked => "Answer the question above first.",
             Suspend if !options.suspend => "Only a guest that runs from a disk in the background can be suspended.",
             Monitor => "This guest has one monitor.",
+            Terminal => "Set the machine's serial port to Socket in Settings, then start it from disk again.",
             Screenshot => "The guest has not drawn anything yet.",
             SecureAttention | Shutdown | Reset | Capture if options.paused => "Resume the guest first.",
             _ => "The guest is still starting.",
@@ -102,6 +111,8 @@ impl Command {
             Pause => "pause",
             Screenshot => "camera",
             FullScreen | Monitor => "monitor",
+            Terminal if options.terminal == Some(true) => "monitor",
+            Terminal => "code",
             Shutdown => "circle",
             Suspend => "drive",
             Reset => "refresh",
@@ -114,11 +125,13 @@ impl Command {
             && match self {
                 Manager | FullScreen | PowerOff => true,
                 Monitor => options.monitor.is_some(),
+                Terminal => options.terminal.is_some(),
                 Pause => options.active || options.paused,
                 // A paused guest is saved as it stands.
                 Suspend => options.suspend && (options.active || options.paused),
                 Screenshot => options.frame,
-                Capture => options.active && options.frame,
+                // The serial terminal takes typing whether or not the display has drawn.
+                Capture => options.active && (options.frame || options.terminal == Some(true)),
                 SecureAttention | Shutdown | Reset => options.active,
             }
     }
@@ -132,7 +145,8 @@ impl Command {
             Screenshot => Some((Key::S, "Ctrl+Shift+S")),
             FullScreen => Some((Key::F11, "F11")),
             Reset => Some((Key::R, "Ctrl+R")),
-            Monitor | Shutdown | Suspend | PowerOff => None,
+            // The manager's Ctrl+T resets a guest, so the terminal has no key of its own: F10 reaches it.
+            Monitor | Terminal | Shutdown | Suspend | PowerOff => None,
         }
     }
 
@@ -147,6 +161,7 @@ impl Command {
             Screenshot => "boxcraft.screenshot",
             FullScreen => "boxcraft.full-screen",
             Monitor => "boxcraft.monitor",
+            Terminal => "boxcraft.console.serial-terminal",
             Shutdown => "boxcraft.shutdown",
             Suspend => "boxcraft.suspend",
             Reset => "boxcraft.reset",
@@ -251,7 +266,7 @@ pub(super) fn toolbar(ui: &mut Ui, options: Options) -> Option<Command> {
     let mut choice = None;
     ui.horizontal_wrapped(|ui| {
         for &cmd in TOOLBAR {
-            if cmd == Monitor && options.monitor.is_none() {
+            if (cmd == Monitor && options.monitor.is_none()) || (cmd == Terminal && options.terminal.is_none()) {
                 continue;
             }
             if cmd == Shutdown {
@@ -263,6 +278,8 @@ pub(super) fn toolbar(ui: &mut Ui, options: Options) -> Option<Command> {
                     PowerOff | Pause => 595.,
                     // One more button than a single-monitor toolbar: keep the row from wrapping at the default width.
                     Monitor => 1200.,
+                    // The serial terminal keeps its words, which say what it is, and three others give way to it.
+                    Reset | FullScreen | Screenshot if options.terminal.is_some() => 1160.,
                     Reset | FullScreen | Screenshot => 960.,
                     _ => 750.,
                 };

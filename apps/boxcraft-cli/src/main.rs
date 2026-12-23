@@ -335,12 +335,25 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Print the last 64 KiB a disk guest wrote to its serial port (Linux x86-64 or a QEMU disk on an Apple silicon Mac, serial set to log).
+    /// Print the last 64 KiB a disk guest wrote to its serial port (Linux x86-64 or a QEMU disk on an Apple silicon Mac, serial set to log or socket).
     /// The guest chooses this text. It can contain secrets.
     SerialLog { id: MachineId },
     /// Print the private Unix socket of a disk guest's serial port (Linux x86-64 or a QEMU disk on an Apple silicon Mac, serial set to socket).
     /// On macOS, a long path also gets a directory and relative path for local tools. One client at a time.
     SerialSocket { id: MachineId },
+    /// Type text on a running disk guest's serial port (serial set to socket) and print the lines it writes back.
+    /// Connects to the socket, sends, reads for --wait-ms and lets go. Refused while another program holds the socket.
+    SerialSend {
+        id: MachineId,
+        /// Sent as UTF-8 bytes, at most 4096. Use --enter to end the line.
+        text: String,
+        /// Press Enter after the text: a carriage return, as a serial terminal sends.
+        #[arg(long)]
+        enter: bool,
+        /// How long to collect the guest's answer, in milliseconds, at most 10000.
+        #[arg(long, default_value_t = 1000)]
+        wait_ms: u64,
+    },
     /// Read CPU count, memory, disk I/O counters and device presence for the current boot.
     Activity { id: MachineId },
     /// Set the memory target in MiB of a running Linux disk guest started with --balloon true, between a quarter
@@ -834,14 +847,24 @@ struct Options {
     /// true or false. Closing the desktop window leaves this Linux disk guest running without asking.
     #[arg(long)]
     keep_running_on_close: Option<bool>,
+    /// On a QEMU disk guest reset: restart (default) or power-off. Does not change installer restarts.
+    #[arg(long)]
+    guest_reset: Option<boxcraft_engine::GuestReset>,
     /// Network card of a QEMU disk guest on Linux: e1000 (the default) or pcnet (AMD PCnet, for DOS and other
     /// systems with no e1000 driver).
     #[arg(long)]
     network_card: Option<boxcraft_engine::NetworkCard>,
-    /// Where a 64-bit QEMU guest on Linux finds its disk and CD: sata (the default) or ide, the legacy PC that
-    /// 32-bit guests always get. IDE leaves room for 1 data disk.
+    /// Where a 64-bit x86 QEMU disk guest finds its disks: sata (the default), ide (the legacy PC that 32-bit
+    /// guests always get, with room for 1 data disk), virtio (VirtIO block) or nvme. VirtIO and NVMe put the disk
+    /// on PCI slot 5 and data disks on 6 to 8, need the guest's driver for them and keep the CD on SATA.
+    /// Arm64 guests have VirtIO block, or NVMe for Windows, whatever is saved.
     #[arg(long)]
     disk_controller: Option<boxcraft_engine::DiskController>,
+    /// true or false. Give a QEMU disk guest a VirtIO random number generator fed from the host's /dev/urandom,
+    /// at PCI slot 4. On for a new machine; a machine saved before it existed has it off. A guest without the
+    /// driver ignores it.
+    #[arg(long)]
+    rng: Option<bool>,
     /// true or false. Give a Linux disk guest the QEMU guest agent channel. Unset, every guest has it except
     /// those labelled DOS, OS/2, ReactOS or a Windows before 10, which would ask for a driver for it.
     #[arg(long)]
@@ -940,9 +963,11 @@ impl Options {
             autostart: self.autostart.unwrap_or(current.autostart),
             clock: self.clock.unwrap_or(current.clock),
             keep_running_on_close: self.keep_running_on_close.unwrap_or(current.keep_running_on_close),
+            guest_reset: self.guest_reset.unwrap_or(current.guest_reset),
             network_card: self.network_card.unwrap_or(current.network_card),
             disk_controller: self.disk_controller.unwrap_or(current.disk_controller),
             guest_agent: self.guest_agent.or(current.guest_agent),
+            rng: self.rng.unwrap_or(current.rng),
             gpu_partition: self.gpu_partition.unwrap_or(current.gpu_partition),
         }
     }
@@ -1455,6 +1480,13 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             let socket = manager.serial_socket(id)?;
             // QEMU leaves the socket file behind when it stops.
             serial_socket_response(id, &socket, manager.is_running(id) && socket.exists(), cfg!(target_os = "macos"))
+        }
+        Command::SerialSend { id, mut text, enter, wait_ms } => {
+            if enter {
+                text.push('\r');
+            }
+            let lines = open()?.serial_send(id, &text, std::time::Duration::from_millis(wait_ms))?;
+            json!({"id":id,"sent":text.len(),"lines":lines})
         }
         Command::Autostart => {
             let (mut started, mut failed) = (Vec::new(), Vec::new());

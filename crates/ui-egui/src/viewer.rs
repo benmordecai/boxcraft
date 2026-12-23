@@ -35,6 +35,8 @@ pub(super) enum Choice {
     Monitor(usize),
     /// Turn sending pointer movement instead of positions on or off.
     HoldPointer,
+    /// Copy everything the serial terminal holds to the host clipboard.
+    CopyTerminal,
 }
 
 /// How an item of the console's menus is marked.
@@ -114,6 +116,14 @@ impl View {
             );
         }
         view.push(Entry::new("boxcraft.view.center", "Center display", Choice::Center, self.actual));
+        if options.terminal == Some(true) {
+            view.push(Entry::new(
+                "boxcraft.view.copy-terminal",
+                "Copy serial terminal text",
+                Choice::CopyTerminal,
+                !options.blocked,
+            ));
+        }
         // A guest that reads its pointer as a mouse follows movement, not positions. One on a PS/2
         // mouse alone has no choice, and the mark says so.
         if let Some((held, choice)) = options.hold_pointer {

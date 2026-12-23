@@ -182,6 +182,9 @@ fn reads(machine: &Machine, runner: Runner, key: &str, linux_only: bool) -> Here
     if key.starts_with("config.clipboard") && runner == Runner::Native && !cfg!(target_os = "macos") {
         return Here::Unused;
     }
+    if key == "config.guest_reset" && runner == Runner::Native {
+        return Here::Unused;
+    }
     if linux_only && runner != Runner::Linux { Here::Unused } else { Here::Used }
 }
 
@@ -325,6 +328,14 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             true,
         ),
         row(
+            "config.rng",
+            "Random number generator",
+            on(c.rng),
+            "A VirtIO device that gives the guest random numbers from this computer, so it need not wait for its own at start. A guest without its driver ignores it.",
+            Devices,
+            true,
+        ),
+        row(
             "config.gpu_partition",
             "GPU partition",
             on(c.gpu_partition),
@@ -339,6 +350,14 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             "Starts this machine in the background when the BoxCraft desktop opens.",
             General,
             true,
+        ),
+        row(
+            "config.guest_reset",
+            "On guest reset",
+            c.guest_reset.label().into(),
+            "Whether a QEMU disk guest restarts or powers off when it resets. Installer restarts are unchanged.",
+            General,
+            false,
         ),
         row(
             "config.keep_running_on_close",
@@ -427,7 +446,7 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             "config.disk_controller",
             "Disk controller",
             c.disk_controller.label().into(),
-            "Where a 64-bit guest finds its disk and CD. IDE is for systems that only look on IDE ports.",
+            "Where a 64-bit guest finds its disks. IDE is for systems that only look on IDE ports. VirtIO block and NVMe need the guest's driver for them and leave the CD on SATA.",
             Storage,
             true,
         ),

@@ -1,8 +1,8 @@
 use super::{action, caption, heading};
 use boxcraft_engine::{
-    Architecture, Clipboard, Clock, CpuModel, DataDisk, Definition, DiskController, DisplayAdapter, Firmware, Machine,
-    MachineId, Network, NetworkCard, Place, Processor, SecureBoot, Serial, Setting, SetupPlan, Status,
-    agent_by_default, describe, live_compatibility,
+    Architecture, Clipboard, Clock, CpuModel, DataDisk, Definition, DiskController, DisplayAdapter, Firmware,
+    GuestReset, Machine, MachineId, Network, NetworkCard, Place, Processor, SecureBoot, Serial, Setting, SetupPlan,
+    Status, agent_by_default, describe, live_compatibility,
 };
 use craft_behavior::{IconId, Selection, keyed};
 use craft_theme::Variant;
@@ -343,10 +343,12 @@ pub struct Editor {
     autostart: bool,
     clock: Clock,
     keep_running_on_close: bool,
+    guest_reset: GuestReset,
     network_card: NetworkCard,
     disk_controller: DiskController,
     /// None follows the guest label, as the saved definition does.
     guest_agent: Option<bool>,
+    rng: bool,
     gpu_partition: bool,
     /// What Hyper-V reports about GPU partitioning, read once when the settings open on Windows.
     gpu_report: Option<boxcraft_engine::gpu_partition::GpuPartitioning>,
@@ -466,9 +468,11 @@ impl Editor {
             network_card: config.network_card,
             disk_controller: config.disk_controller,
             guest_agent: config.guest_agent,
+            rng: config.rng,
             gpu_partition: config.gpu_partition,
             gpu_report: super::HYPERV_MANAGED_HOST.then(boxcraft_engine::gpu_partition::host_report),
             keep_running_on_close: config.keep_running_on_close,
+            guest_reset: config.guest_reset,
         }
     }
 
@@ -659,10 +663,12 @@ impl Editor {
             autostart: self.autostart,
             clock: self.clock,
             keep_running_on_close: self.keep_running_on_close,
+            guest_reset: self.guest_reset,
             network_card: self.network_card,
             disk_controller: self.disk_controller,
             // A choice that matches the label's default is not saved, so it follows a later change of label.
             guest_agent: self.guest_agent.filter(|&on| on != agent_by_default(self.guest.trim())),
+            rng: self.rng,
             gpu_partition: self.gpu_partition,
         };
         definition.validate().map_err(|invalid| Refused {
@@ -983,7 +989,7 @@ impl Editor {
                     choices(ui, "Serial port", &mut self.serial, Serial::ALL, Serial::label);
                     caption(
                         ui,
-                        "Off by default. Log file keeps what the guest writes to its first serial port in the VM's folder, up to 2 MiB, shown from the troubleshooting log page. Socket gives one local program at a time a private Unix socket in the VM's folder; boxcraft-cli serial-socket prints its path. Nothing listens on the network. Serial output can contain anything the guest prints, including passwords. Applies at the next start from disk, never during guided setup.",
+                        "Off by default. Log file keeps what the guest writes to its first serial port in the VM's folder, up to 2 MiB, shown from the troubleshooting log page. Socket gives one program at a time a private Unix socket in the VM's folder, such as the console's serial terminal or boxcraft-cli serial-send; boxcraft-cli serial-socket prints its path for others. It keeps the same log of what the guest writes. Nothing listens on the network. Serial output can contain anything the guest prints, including passwords. Applies at the next start from disk, never during guided setup.",
                     );
                 }
             }
@@ -1063,6 +1069,15 @@ impl Editor {
         ui.add_enabled_ui(editable, |ui| self.clipboard_section(ui));
         ui.add_space(14.);
         super::section(ui, "Starting and closing");
+        if self.runs_on_qemu || super::PERSISTENT_HOST {
+            ui.add_enabled_ui(editable, |ui| {
+                choices(ui, "On guest reset", &mut self.guest_reset, GuestReset::ALL, GuestReset::label);
+                caption(
+                    ui,
+                    "Power off ends a QEMU disk session when the guest resets. Installer restarts are unchanged.",
+                );
+            });
+        }
         // A QEMU disk guest on Linux and on a Mac, and a Hyper-V disk guest on Windows, keeps running without its
         // window. Only Linux starts with BoxCraft.
         let keeps = super::PERSISTENT_HOST
@@ -1370,6 +1385,19 @@ impl Editor {
             );
         }
         ui.add_space(14.);
+        super::section(ui, "Random number generator");
+        // Only a QEMU disk guest has the device, on Linux and on a Mac alike.
+        if super::PERSISTENT_HOST || self.runs_on_qemu {
+            Checkbox::new(Bind::bound(&mut self.rng)).label("Add a random number generator").show(ui);
+            caption(
+                ui,
+                "On for new machines. A VirtIO device on PCI slot 4 gives the guest random numbers from this computer, so it need not wait for its own when it starts. A guest without its driver ignores it. It applies at the next start from disk, and turning it on in a machine saved without it can move devices that have no fixed slot by one, which an installed system notices.",
+            );
+        } else {
+            readout(ui, "Saved random number generator", if self.rng { "On" } else { "Off" });
+            caption(ui, &format!("The random number generator is offered for QEMU disk guests. {ELSEWHERE}"));
+        }
+        ui.add_space(14.);
         super::section(ui, "USB and GPU devices of this computer");
         caption(
             ui,
@@ -1546,14 +1574,20 @@ impl Editor {
                 "This is a planned capacity. This host currently supports live ISOs, not writable virtual disks."
             },
         );
-        // Only QEMU has the choice, and a 32-bit guest is on the legacy PC already.
-        if super::PERSISTENT_HOST && self.architecture.resolved() != Architecture::X86 {
+        // Only QEMU has the choice, a 32-bit guest is on the legacy PC already and the Arm board decides for itself.
+        let qemu = super::PERSISTENT_HOST || self.runs_on_qemu;
+        if qemu && self.architecture.resolved() == Architecture::X86_64 {
             choices(ui, "Disk controller", &mut self.disk_controller, DiskController::ALL, DiskController::label);
             caption(
                 ui,
-                "SATA by default. IDE gives a 64-bit guest the legacy PC that 32-bit guests always have, for systems that look for their disk and CD on IDE ports only, such as TempleOS. It applies at the next start and leaves room for 1 data disk. A system installed on one controller may not start on the other.",
+                "SATA by default. IDE gives a 64-bit guest the legacy PC that 32-bit guests always have, for systems that look for their disk and CD on IDE ports only, such as TempleOS. It leaves room for 1 data disk. VirtIO block and NVMe put the disk and data disks on PCI slots 5 to 8 of an x86-64 guest, which then needs a driver for them, and leave the CD on SATA. A choice applies at the next start. A system installed on one controller may not start on another.",
             );
-        } else if super::PERSISTENT_HOST {
+        } else if qemu && self.architecture.resolved() == Architecture::Aarch64 {
+            caption(
+                ui,
+                "An Arm64 machine has its disks on VirtIO block, or on NVMe for Windows, so it has no disk controller choice.",
+            );
+        } else if qemu {
             caption(
                 ui,
                 "A 32-bit machine always has its disk and CD on IDE ports, so it has no disk controller choice.",
@@ -1567,8 +1601,8 @@ impl Editor {
             None => caption(ui, "Data disks are offered once this machine has a disk."),
             Some(why) => caption(ui, why),
         }
-        if !super::PERSISTENT_HOST {
-            caption(ui, "The disk controller choice is offered for QEMU disk guests on Linux x86-64.");
+        if !qemu {
+            caption(ui, "The disk controller choice is offered for QEMU disk guests.");
         }
         ui.add_space(14.);
         super::section(ui, "Optical drive");
@@ -1669,7 +1703,7 @@ impl Editor {
             || self.architecture == Architecture::X86
             || self.disk_controller == DiskController::Ide
         {
-            caption(ui, "Secure Boot needs UEFI firmware on a 64-bit machine with the SATA disk controller.");
+            caption(ui, "Secure Boot needs UEFI firmware on a 64-bit machine with a disk controller other than IDE.");
             beside(ui, &self.problem, Field::SecureBoot);
             return;
         }

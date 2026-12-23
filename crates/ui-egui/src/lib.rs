@@ -24,6 +24,7 @@ mod raw;
 mod remote;
 mod remote_display;
 mod shares;
+mod terminal;
 mod updates;
 pub use updates::{UPDATE_APP, finish_update};
 #[cfg(test)]
@@ -36,7 +37,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use boxcraft_engine::{Definition, Host, Machine, MachineId, Manager, Sort, Status, inspect, plan_install_with};
+use boxcraft_engine::{
+    Definition, Host, Machine, MachineId, Manager, Serial, Sort, Status, inspect, plan_install_with,
+};
 use craft_behavior::{IconId, Selection};
 use craft_dialogs::{Answer, Dialogs, FileDialog, Wake};
 use craft_theme::variant::Tone;
@@ -1290,6 +1293,12 @@ impl Desktop {
             let view = self.views.entry(running.id).or_default();
             if PERSISTENT_HOST {
                 running.sync_traffic(&self.manager);
+            }
+            // Hardware settings stay as they are while the guest runs, so this is read once. The engine says
+            // which hosts give a QEMU disk guest its serial port.
+            if running.serial_socket.is_none() {
+                let socket = self.manager.get(running.id).is_ok_and(|m| m.config.serial == Serial::Socket);
+                running.serial_socket = Some(socket && self.manager.serial_port(running.id).is_ok());
             }
             running.show(ui, self.manager.path(), view);
             return;

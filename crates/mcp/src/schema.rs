@@ -19,6 +19,8 @@ pub(super) const EDITABLE: &[&str] = &[
     "group",
     "favorite",
     "serial",
+    "disk_controller",
+    "rng",
 ];
 
 pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: bool, allow_agent: bool) -> Vec<Value> {
@@ -146,7 +148,7 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
         tools.push(tool(
             "serial_log",
             "Guest serial log",
-            "Read the end of what a disk guest wrote to its serial port, as text lines, where the host offers a serial log and the machine's serial port is set to log. The guest chooses this text. It can contain secrets.",
+            "Read the end of what a disk guest wrote to its serial port, as text lines, where the host offers a serial port and the machine's serial port is set to log or socket. The guest chooses this text. It can contain secrets.",
             machine(),
             Effect::ReadOnly,
         ));
@@ -228,6 +230,21 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             Effect::Files,
         ));
         tools.push(tool(
+            "serial_send",
+            "Type on the guest's serial port",
+            "Send text to the serial port of the selected running disk guest whose serial port is set to socket, for a guest whose console is its serial port. The text goes out as UTF-8 bytes, at most 4096, with no keyboard layout: enter adds a carriage return, as a terminal's Enter key sends. QEMU serves one client on the socket at a time, so this is refused while another program or the desktop's serial terminal holds it. With the capture grant, lines holds what the guest wrote back within wait_ms. This may change guest data. Read serial_log and get user approval before sending.",
+            object(
+                json!({
+                    "id":id(),
+                    "text":string("Text to send"),
+                    "enter":{"type":"boolean","description":"Press Enter after the text. Defaults to false"},
+                    "wait_ms":{"type":"integer","minimum":0,"maximum":10000,"description":"How long to collect the guest's answer. Defaults to 1000"}
+                }),
+                &["id", "text"],
+            ),
+            Effect::Files,
+        ));
+        tools.push(tool(
             "click",
             "Click in the guest",
             "Click a pointer button at a pixel of the selected running guest's display, counted from the top left of the display at its own size. Take a screenshot first: its text gives the display size and the scale to multiply an image position by. The left button is pressed once unless button and count say otherwise: right opens a context menu, count 2 is a double click. This may change guest data. Check the screen and get user approval before clicking.",
@@ -291,6 +308,8 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
                 "group":string("Group heading the machine is listed under. Empty for none"),
                 "favorite":{"type":"boolean","description":"Favorites are listed first in their group"},
                 "serial":{"type":"string","enum":["off","log","socket"],"description":"Guest serial port of a QEMU disk guest, where the host offers one. log keeps the end of what the guest writes for serial_log"},
+                "disk_controller":{"type":"string","enum":["sata","ide","virtio","nvme"],"description":"Where a 64-bit x86 QEMU disk guest finds its disks, from the next start: sata (the default), ide (the legacy PC, 1 data disk), virtio (VirtIO block) or nvme. VirtIO and NVMe need the guest's driver and keep the CD on SATA. 32-bit and Arm64 guests ignore it"},
+                "rng":{"type":"boolean","description":"A VirtIO random number generator fed from the host, at PCI slot 4 of a QEMU disk guest, from the next start. On for a new machine"},
             })
         };
         let mut edit = settings();

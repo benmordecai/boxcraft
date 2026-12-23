@@ -114,6 +114,10 @@ pub(super) struct Running {
     options: Options,
     /// The id of an item of the console's menus chosen in the system menu bar, run at the next draw.
     chosen: Option<String>,
+    /// The machine's serial port is a socket this host gives a QEMU disk guest. The desktop reads it once.
+    pub serial_socket: Option<bool>,
+    /// The serial terminal, and whether it shows instead of the display.
+    serial: crate::terminal::SerialView,
 }
 
 /// Host clipboard text on its way to the guest as key presses.
@@ -249,6 +253,8 @@ impl Running {
             #[cfg(target_os = "macos")]
             options: Options::default(),
             chosen: None,
+            serial_socket: None,
+            serial: Default::default(),
         }
     }
     /// Apply a Devices menu request, then refresh what the header says about a traffic capture.
@@ -283,6 +289,7 @@ impl Running {
         self.release();
         self.cancel_clipboard_work();
         self.clipboard_shown = false;
+        self.serial.close();
         self.visible = false;
         std::mem::take(&mut self.fullscreen)
     }
@@ -343,6 +350,8 @@ impl Running {
     }
     fn hide(&mut self, ctx: &Context) {
         self.release();
+        // Let go of the serial socket while the console is away, so another program can have it.
+        self.serial.close();
         if self.fullscreen {
             self.toggle_fullscreen(ctx);
         }
@@ -1014,6 +1023,12 @@ impl Running {
             Command::SecureAttention => self.send(Control::CtrlAltDel),
             Command::Screenshot => self.snapshot(dir),
             Command::FullScreen => self.toggle_fullscreen(ctx),
+            Command::Terminal => {
+                self.serial.shown = !self.serial.shown;
+                if !self.serial.shown {
+                    self.serial.close();
+                }
+            }
             Command::Monitor => self.show_monitor(usize::from(self.monitor == Some(0))),
             Command::Shutdown => {
                 if self.dispatch(Control::Shutdown) {
@@ -1187,6 +1202,15 @@ impl Running {
                     Err(e) => format!("Cannot read the host clipboard ({e})"),
                 };
             }
+            Choice::CopyTerminal => {
+                let text = self.serial.text();
+                self.info = match host_clipboard().write_text(&text) {
+                    Ok(_) => {
+                        format!("Copied {} lines of the serial terminal to the host clipboard.", text.lines().count())
+                    }
+                    Err(e) => format!("Cannot write the host clipboard ({e})"),
+                };
+            }
             Choice::Copy => {
                 // The manual copy supersedes automatic work still
                 // queued, which must not overwrite the host clipboard
@@ -1270,6 +1294,13 @@ impl Running {
             "Live ISO"
         };
         let elapsed = self.started.elapsed().as_secs();
+        // Only a guest started from its disk here has the serial socket.
+        let serial = self.serial_socket == Some(true) && persistent && disk && !self.session.installing();
+        if !serial && self.serial.shown {
+            self.serial.shown = false;
+            self.serial.close();
+        }
+        let terminal = serial && self.serial.shown;
         let options = Options {
             active: ready,
             paused,
@@ -1296,6 +1327,7 @@ impl Running {
             hold_pointer: self.guest_relative.map(|guest| (self.relative(), !guest)),
             type_text: cfg!(target_os = "windows") && self.session.console().is_some() && !self.session.installing(),
             monitor: self.monitor,
+            terminal: serial.then_some(self.serial.shown),
         };
         #[cfg(target_os = "macos")]
         {
@@ -1454,6 +1486,14 @@ impl Running {
                         "Esc to cancel"
                     } else if paused {
                         "Paused  ·  Ctrl+P to resume"
+                    } else if terminal && !self.serial.connected() {
+                        "The serial terminal is not connected"
+                    } else if terminal && self.captured {
+                        "Serial terminal has input  ·  Ctrl+Alt to release"
+                    } else if terminal && self.rules.click_captures {
+                        "Click or Ctrl+G to type in the serial terminal"
+                    } else if terminal {
+                        "Ctrl+G to type in the serial terminal"
                     } else if self.captured && self.relative() {
                         "Guest has input and the pointer  ·  Ctrl+Alt to release"
                     } else if self.captured {
@@ -1466,7 +1506,7 @@ impl Running {
                         "Click or Ctrl+G to send input"
                     };
                     Text::new(commands::host_keys(hint)).show(ui);
-                    if let Some(frame) = self.frame.as_ref() {
+                    if !terminal && let Some(frame) = self.frame.as_ref() {
                         Divider::vertical().show(ui);
                         let scale = if view.actual() {
                             "Actual size"
@@ -1523,6 +1563,13 @@ impl Running {
                 }
             });
         });
+        // A command above may have switched to the display or the manager, which let go of the socket.
+        if terminal && self.visible && self.serial.shown {
+            self.serial.open(library, self.id, ui.ctx());
+            self.serial.poll(ui.ctx());
+            egui::CentralPanel::default().show(ui, |ui| self.terminal(ui, block_input));
+            return;
+        }
         // design: allow[raw-colour](the guest's screen: black around its picture in every theme, as a monitor is)
         let screen = egui::Frame::NONE.fill(Color32::BLACK);
         egui::CentralPanel::default().frame(screen).show(ui, |ui| {
@@ -1596,6 +1643,68 @@ impl Running {
                 ui.memory_mut(|memory| memory.surrender_focus(target));
             }
         });
+    }
+    /// The serial terminal in the console's central area. Typing goes to the guest's serial port while
+    /// the console has input, as it goes to the display otherwise, and Ctrl+Alt takes it back.
+    fn terminal(&mut self, ui: &mut Ui, block_input: bool) {
+        let available =
+            !block_input && self.confirm.is_none() && !self.closing && self.transfer.is_none() && self.typing.is_none();
+        let (area, retry) = self.serial.show(ui, self.captured);
+        if retry {
+            self.serial.close();
+            ui.ctx().request_repaint();
+        }
+        if self.status == "Running" && available && self.serial.connected() {
+            self.serial_input(ui, area);
+        } else if self.captured && !self.serial.connected() {
+            self.release();
+        }
+        // As for the display: the terminal owns the keyboard while it has input, so Tab cannot arm a toolbar button.
+        let target = egui::Id::unique(("serial terminal", self.id));
+        if self.captured {
+            let region = ui.interact(area, target, egui::Sense::focusable_noninteractive());
+            region.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Terminal, true, "Serial terminal input"));
+            if !region.has_focus() {
+                region.request_focus();
+            }
+            ui.memory_mut(|memory| {
+                memory.set_focus_lock_filter(
+                    target,
+                    egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true },
+                )
+            });
+        } else {
+            ui.memory_mut(|memory| memory.surrender_focus(target));
+        }
+    }
+    fn serial_input(&mut self, ui: &mut Ui, area: egui::Rect) {
+        let keys = craft_ui::runtime::keys::pass_events(ui.ctx());
+        if self.wait_for_ctrl_release {
+            // The Ctrl of Ctrl+G is still down: its next key is not for the guest.
+            self.wait_for_ctrl_release = ui.input(|i| i.modifiers.ctrl);
+            if self.wait_for_ctrl_release {
+                return;
+            }
+        }
+        for (_, event) in &keys {
+            if let Input::PointerButton { pos, pressed: true, .. } = event {
+                if !area.contains(*pos) {
+                    self.release();
+                    return;
+                }
+                self.captured |= self.rules.click_captures;
+            }
+        }
+        if !self.captured {
+            return;
+        }
+        let text = ui.input(|i| i.events.clone());
+        let bytes = crate::terminal::typed(&keys, &text);
+        if !bytes.is_empty()
+            && let Err(error) = self.serial.send(&bytes)
+        {
+            self.info = error;
+        }
     }
     /// Ask once the console area has held still, then say so once if the guest chose another size.
     fn follow(&mut self, ctx: &Context, area: egui::Vec2, shown: egui::Vec2) {

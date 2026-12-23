@@ -167,7 +167,12 @@ impl Saved {
 
     /// Refuse a start that would give the saved memory other hardware or another disk.
     pub(super) fn fits(&self, now: &Launch, files: &[&Path]) -> Result<(), String> {
-        if now.args != self.launch.args {
+        // The serial log of a socket port is the host's copy of the output, not the guest's hardware, so a
+        // state saved before socket ports kept one still resumes.
+        let guest = |args: &[String]| -> Vec<String> {
+            args.iter().map(|arg| arg.replace(super::serial::SOCKET_LOG, "")).collect()
+        };
+        if guest(&now.args) != guest(&self.launch.args) {
             return Err(CHANGED.into());
         }
         if self.files.as_ref().is_some_and(|then| stamps(files).as_ref() != Some(then)) {
@@ -380,6 +385,12 @@ fn a_resume_is_refused_when_the_arguments_or_the_disk_changed_since_the_suspend(
     saved.fits(&same, &files).unwrap();
     let more_memory = Launch { args: vec!["qemu".into(), "-m".into(), "1024M".into()], ..same.clone() };
     assert_eq!(saved.fits(&more_memory, &files).err().as_deref(), Some(CHANGED));
+    // A socket port that now also keeps its log is the same port to the guest.
+    let port = |chardev: &str| launch(&["qemu", "-chardev", chardev, "-name", "BoxCraft-SESSION"]);
+    let before = "socket,id=serial0,path=serial,server=on,wait=off";
+    let (old, _) = folder_with_state(&port(before));
+    let logged = port(&format!("{before}{}", super::serial::SOCKET_LOG));
+    Saved::load(old.path()).unwrap().fits(&Launch { token: MachineId::new_v4(), ..logged }, &[]).unwrap();
     // Another disk state under the saved memory would damage the disk: a restored snapshot, a resize.
     fs::write(&disk, b"another disk").unwrap();
     assert_eq!(saved.fits(&same, &files).err().as_deref(), Some(DISK_CHANGED));

@@ -400,6 +400,7 @@ fn input_requires_a_single_machine_and_a_separate_grant() {
                 let point = json!({"id":id,"x":1,"y":1});
                 let gestures = [
                     ("type_text", json!({"id":id,"text":"ls"})),
+                    ("serial_send", json!({"id":id,"text":"ls","enter":true})),
                     ("click", point.clone()),
                     ("click", json!({"id":id,"x":1,"y":1,"button":"right","count":2})),
                     ("drag", json!({"id":id,"from_x":1,"from_y":1,"to_x":9,"to_y":9})),

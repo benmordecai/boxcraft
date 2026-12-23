@@ -6,7 +6,7 @@ use crate::{
     live::{Process, add_devices},
 };
 use boxcraft_model::tools::{self, Tool};
-use boxcraft_model::{Architecture, Clipboard, Clock, Definition, Forward, MachineId, Network, Share};
+use boxcraft_model::{Architecture, Clipboard, Clock, Definition, DiskController, Forward, MachineId, Network, Share};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 #[cfg(unix)]
@@ -1303,6 +1303,17 @@ pub fn preflight(cfg: &Definition, guided: bool) -> Result<(), String> {
         bridged(cfg)?;
     }
     cfg.validate().map_err(text)?;
+    // Guided setup's answers name the PC's SATA or IDE disk, and Windows Setup has no driver for the others.
+    let bus = DiskBus::of(cfg);
+    if guided
+        && matches!(bus, DiskBus::VirtioBlock | DiskBus::Nvme)
+        && cfg.architecture.resolved() != Architecture::Aarch64
+    {
+        return Err(format!(
+            "Guided setup installs onto a SATA disk. Choose SATA under Settings → Storage → Disk controller for the installation, or install manually onto {}.",
+            bus.label()
+        ));
+    }
     crate::cpus_fit(cfg)?;
     crate::memory_exists(cfg)?;
     crate::qemu_disk(cfg)?;
@@ -1666,7 +1677,11 @@ impl DiskBus {
         } else if cfg.legacy_pc() {
             Self::Ide
         } else {
-            Self::Sata
+            match cfg.disk_controller {
+                DiskController::Virtio => Self::VirtioBlock,
+                DiskController::Nvme => Self::Nvme,
+                DiskController::Sata | DiskController::Ide => Self::Sata,
+            }
         }
     }
 
@@ -1679,23 +1694,61 @@ impl DiskBus {
         }
     }
 
-    /// The device of the system disk. A disc that boots once comes before it on the Arm board.
-    fn system(self) -> &'static str {
-        match self {
-            Self::Nvme => "nvme,drive=system,serial=boxcraft-system,bootindex=1",
-            Self::VirtioBlock => "virtio-blk-pci,drive=system,bootindex=1",
-            Self::Sata | Self::Ide => "ide-hd,bus=ide.0,unit=0,drive=system",
+    /// The device of the system disk. A disc that boots once comes before it on the Arm board. On the PC
+    /// a VirtIO or NVMe disk has a fixed PCI slot, and when it is to boot first it is named to the firmware,
+    /// so that OVMF tries it before the network once a change of controller has put its entry last. A start
+    /// that boots a floppy or an installer first leaves the order to `-boot`, as a SATA disk does.
+    fn system(self, pc: bool, first: bool) -> String {
+        let index = if first { ",bootindex=1" } else { "" };
+        let addr = slot::SYSTEM_DISK;
+        match (self, pc) {
+            (Self::Nvme, false) => "nvme,drive=system,serial=boxcraft-system,bootindex=1".into(),
+            (Self::VirtioBlock, false) => "virtio-blk-pci,drive=system,bootindex=1".into(),
+            (Self::Nvme, true) => format!("nvme,drive=system,serial=boxcraft-system,addr={addr:#04x}{index}"),
+            (Self::VirtioBlock, true) => format!("{VIRTIO_BLOCK},drive=system,addr={addr:#04x}{index}"),
+            (Self::Sata | Self::Ide, _) => "ide-hd,bus=ide.0,unit=0,drive=system".into(),
         }
     }
 
-    /// The device of data disk `index`, on the PC in the drive slot `(bus, unit)`.
-    fn data(self, index: usize, (bus, unit): (u8, u8)) -> String {
+    /// The device of data disk `index`, on the PC in the drive slot `(bus, unit)`, or for VirtIO and NVMe in
+    /// the PCI slot after the system disk's.
+    fn data(self, index: usize, (bus, unit): (u8, u8), pc: bool) -> String {
+        let (addr, virtio) = match pc {
+            true => (format!(",addr={:#04x}", usize::from(slot::SYSTEM_DISK) + 1 + index), VIRTIO_BLOCK),
+            false => (String::new(), "virtio-blk-pci"),
+        };
         match self {
-            Self::Nvme => format!("nvme,drive=data{index},serial=boxcraft-data{index}"),
-            Self::VirtioBlock => format!("virtio-blk-pci,drive=data{index}"),
+            Self::Nvme => format!("nvme,drive=data{index},serial=boxcraft-data{index}{addr}"),
+            Self::VirtioBlock => format!("{virtio},drive=data{index}{addr}"),
             Self::Sata | Self::Ide => format!("ide-hd,bus=ide.{bus},unit={unit},drive=data{index}"),
         }
     }
+}
+
+/// The PCI slots on bus 0 of the devices BoxCraft gives a fixed address, so that turning another device on or
+/// off never moves them: some guests find a device by its slot. Every other device takes the lowest free slot
+/// in the order of the arguments, as QEMU gives it, which is how machines saved before kept their layout.
+/// Nothing that takes a free slot comes before them in the arguments and reaches slot 4: the display and the
+/// agent's serial controller take at most slots 1 to 3.
+pub mod slot {
+    /// The random number generator, ahead of every other device.
+    pub const RNG: u8 = 0x04;
+    /// A VirtIO or NVMe system disk on the PC. Its data disks follow in the next three slots.
+    pub const SYSTEM_DISK: u8 = 0x05;
+}
+
+// The VirtIO devices added since the PC got a fixed layout are VirtIO 1.0 only, with the device IDs the
+// standard gives them. A guest whose driver knows only those, as small systems' drivers often do, finds them,
+// and so do every Linux since 4.0, Windows with its VirtIO drivers and OVMF. A guest that knows
+// only the older transitional IDs does not, and keeps SATA. The Arm board's disks are as they always were.
+const VIRTIO_BLOCK: &str = "virtio-blk-pci-non-transitional";
+
+/// The random number generator: VirtIO entropy from the host's /dev/urandom, which never blocks. QEMU for
+/// Windows has no such file and reads the system's generator instead.
+fn rng_args() -> [String; 4] {
+    let backend = if cfg!(windows) { "rng-builtin,id=rng0" } else { "rng-random,id=rng0,filename=/dev/urandom" };
+    let device = format!("virtio-rng-pci-non-transitional,rng=rng0,addr={:#04x}", slot::RNG);
+    ["-object".into(), backend.into(), "-device".into(), device]
 }
 
 /// The network card of a QEMU disk guest as (QEMU device, name for people). The Arm board's guests bring a
@@ -1865,6 +1918,10 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     // The legacy PC has the IDE ports. A 64-bit guest that asks for IDE gets it with its own processor and pointer.
     let ide = cfg.legacy_pc();
     cmd.current_dir(plan.dir).args(["-no-user-config", "-nodefaults"]);
+    // Ahead of every device that takes a free slot, so its own slot is never taken.
+    if cfg.rng {
+        cmd.args(rng_args());
+    }
     // A detached QEMU is a forked process that never ran exec. Saving the state of Apple's interrupt
     // controller there first uses a system class, which the Objective-C runtime answers by ending the
     // process unless this is set. Without it a suspend to disk would cut the guest's power.
@@ -1941,7 +1998,8 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         system["encrypt"] = json!({"format":"luks","key-secret":"disk-key"});
     }
     let bus = DiskBus::of(cfg);
-    cmd.arg("-blockdev").arg(system.to_string()).args(["-device", bus.system()]);
+    let (pc, first) = (!arm, !run.floppy && !(plan.optical.is_some() && plan.installer));
+    cmd.arg("-blockdev").arg(system.to_string()).arg("-device").arg(bus.system(pc, first));
     // Q35 has six one-drive ports and the optical drives use ports 2 and 3. A legacy PC has two
     // two-drive channels, and the optical drives fill the second.
     let slots: &[(u8, u8)] = if ide { &[(0, 1)] } else { &[(1, 0), (4, 0), (5, 0)] };
@@ -1955,7 +2013,7 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
                     .to_string(),
             )
             .arg("-device")
-            .arg(bus.data(index, slot));
+            .arg(bus.data(index, slot, pc));
     }
     if arm {
         cmd.args(["-device", "qemu-xhci,id=pointer", "-device", "usb-kbd,bus=pointer.0"]);
@@ -2032,6 +2090,13 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
             cmd.arg("-virtfs").arg(virtfs(share, index)?);
         }
     }
+    // Guided setup decides for itself whether an installer needs to reboot.
+    if !plan.setup.as_ref().map_or_else(
+        || plan.installer || cfg.guest_reset == boxcraft_model::GuestReset::Restart,
+        |setup| setup.restarts,
+    ) {
+        cmd.arg("-no-reboot");
+    }
     if let Some(setup) = &plan.setup {
         if let Some(seed) = setup.seed {
             // The answer disc is never booted. On the Arm board it comes after the installer and the disk.
@@ -2052,9 +2117,6 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         cmd.args(["-serial", "file:install.log"]);
         if let (Some(kernel), Some(initrd)) = (setup.kernel, setup.initrd) {
             cmd.arg("-kernel").arg(kernel).arg("-initrd").arg(initrd).args(["-append", setup.append]);
-        }
-        if !setup.restarts {
-            cmd.arg("-no-reboot");
         }
     } else if !plan.devices.is_empty() {
         plan.devices.validate(&crate::devices())?;
@@ -3085,6 +3147,53 @@ fn a_disc_installer_boots_its_own_loader_and_may_restart() {
 }
 
 #[test]
+fn ordinary_qemu_disk_boot_can_power_off_on_guest_reset() {
+    use boxcraft_model::GuestReset;
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("disk.qcow2");
+    std::fs::write(&image, "").unwrap();
+    let configuration = Definition { architecture: Architecture::X86_64, ..Default::default() };
+    let disk_boot = |guest_reset, installer, setup| {
+        let config = Definition { guest_reset, ..configuration.clone() };
+        preview(&Boot {
+            id: MachineId::nil(),
+            config: &config,
+            dir: dir.path(),
+            image: &image,
+            key: None,
+            data: &[],
+            forwards: &[],
+            shares: &[],
+            efi: None,
+            devices: &Passthrough::default(),
+            optical: None,
+            installer,
+            disc_prompt: false,
+            floppy: None,
+            setup,
+        })
+        .unwrap()
+        .iter()
+        .any(|arg| arg == "-no-reboot")
+    };
+    let setup = |restarts| Setup {
+        kernel: None,
+        initrd: None,
+        restarts,
+        append: "",
+        seed: None,
+        drivers: None,
+        online: false,
+        tpm: false,
+    };
+    assert!(!disk_boot(GuestReset::Restart, false, None));
+    assert!(disk_boot(GuestReset::Shutdown, false, None));
+    assert!(!disk_boot(GuestReset::Shutdown, true, None));
+    assert!(!disk_boot(GuestReset::Shutdown, true, Some(setup(true))));
+    assert!(disk_boot(GuestReset::Restart, true, Some(setup(false))));
+}
+
+#[test]
 fn data_disks_fill_the_free_drive_slots_and_a_saved_disc_is_inserted_without_booting_first() {
     let dir = tempfile::tempdir().unwrap();
     let file = |name: &str| {
@@ -3164,6 +3273,109 @@ fn data_disks_fill_the_free_drive_slots_and_a_saved_disc_is_inserted_without_boo
     assert!(!labelled("ReactOS", None) && labelled("ReactOS", Some(true)));
     let dos = Definition { guest: "FreeDOS".into(), architecture: Architecture::X86_64, ..Default::default() };
     assert!(!has(&with(dos, &[], false).unwrap(), "virtio-serial"));
+}
+
+#[test]
+fn virtio_and_nvme_disks_and_the_random_number_generator_keep_their_pci_slots() {
+    use boxcraft_model::DiskController;
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| {
+        let path = dir.path().join(name);
+        fs::write(&path, b"").unwrap();
+        path
+    };
+    let (image, iso) = (file("disk.qcow2"), file("saved.iso"));
+    let data = [file("data-a.qcow2"), file("data-b.qcow2")];
+    let run: Instance =
+        serde_json::from_value(json!({"id":MachineId::nil(),"token":MachineId::nil(),"guided":false,"optical":true}))
+            .unwrap();
+    let busy_run: Instance = serde_json::from_value(
+        json!({"id":MachineId::nil(),"token":MachineId::nil(),"guided":false,"optical":true,"network":true,"balloon":true}),
+    )
+    .unwrap();
+    let start_with = |config: Definition, installer, run: &Instance| {
+        let plan = Boot {
+            id: run.id,
+            config: &config,
+            dir: dir.path(),
+            image: &image,
+            key: None,
+            data: &data,
+            forwards: &[],
+            shares: &[],
+            efi: None,
+            devices: &Passthrough::default(),
+            optical: Some(&iso),
+            installer,
+            disc_prompt: false,
+            floppy: None,
+            setup: None,
+        };
+        let cmd = command(&plan, run).unwrap();
+        cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>()
+    };
+    let start = |config, installer| start_with(config, installer, &run);
+    let args = |config| start(config, false);
+    let devices = |args: &[String]| -> Vec<String> {
+        args.windows(2).filter(|pair| pair[0] == "-device").map(|pair| pair[1].clone()).collect()
+    };
+    let pinned = |args: &[String]| -> Vec<String> {
+        devices(args).into_iter().filter(|device| device.contains(",addr=")).collect()
+    };
+    let x86 = |disk_controller| Definition {
+        architecture: Architecture::X86_64,
+        disk_controller,
+        network: Network::Disconnected,
+        ..Default::default()
+    };
+    for (controller, model) in [(DiskController::Virtio, VIRTIO_BLOCK), (DiskController::Nvme, "nvme")] {
+        let plain = args(x86(controller));
+        let listed = devices(&plain);
+        assert!(listed.iter().any(|d| d.starts_with(&format!("{model},drive=system")) && d.contains(",addr=0x05")));
+        assert!(listed.iter().any(|d| d.starts_with(&format!("{model},drive=data1")) && d.ends_with("addr=0x07")));
+        assert!(!listed.iter().any(|d| d.starts_with("ide-hd")), "{listed:?}");
+        // The CD stays on the board's SATA ports. The disk is named to the firmware only when it boots first, and
+        // an installer start leaves the order to -boot, as a SATA disk does.
+        assert!(plain.iter().any(|arg| arg.contains("if=ide,index=2,id=optical2")) && plain.contains(&"-boot".into()));
+        let first =
+            |args: &[String]| devices(args).iter().any(|d| d.contains("drive=system") && d.contains("bootindex"));
+        assert!(first(&plain) && !first(&start(x86(controller), true)));
+        // Turning other devices on or off moves none of the devices with a fixed slot.
+        let busier = Definition {
+            network: Network::Nat,
+            guest_agent: Some(true),
+            sound: true,
+            balloon: true,
+            ..x86(controller)
+        };
+        let busy = start_with(busier, false, &busy_run);
+        assert!(devices(&busy).iter().any(|d| d.starts_with("e1000")), "{busy:?}");
+        assert!(devices(&busy).iter().any(|d| d.contains("balloon")), "{busy:?}");
+        assert_eq!(pinned(&busy), pinned(&plain));
+        // Guided setup's answers name a SATA disk, so it is refused before anything is made.
+        assert!(preflight(&Definition { name: "Lab".into(), ..x86(controller) }, true).unwrap_err().contains("SATA"));
+        let quieter = Definition { guest_agent: Some(false), rng: false, ..x86(controller) };
+        assert_eq!(pinned(&args(quieter)), pinned(&plain)[1..]);
+    }
+    // A new machine has the generator, ahead of every device that takes a free slot.
+    let sata = args(x86(DiskController::Sata));
+    assert_eq!(devices(&sata)[0], "virtio-rng-pci-non-transitional,rng=rng0,addr=0x04");
+    // A machine saved before the setting has none, so its arguments stay as they were. Turning it on only adds it.
+    let saved: Definition = serde_json::from_value(json!({
+        "name":"Old", "guest":"Linux", "cpus":1, "memory_mib":512, "disk_gib":1, "network":"disconnected",
+        "architecture":"x86_64"
+    }))
+    .unwrap();
+    let old = args(saved.clone());
+    assert!(!old.iter().any(|arg| arg.contains("rng")) && pinned(&old).is_empty(), "{old:?}");
+    let with_rng = args(Definition { rng: true, ..saved });
+    let at = with_rng.iter().position(|arg| arg == "-object").unwrap();
+    assert_eq!([&with_rng[..at], &with_rng[at + 4..]].concat(), old);
+    // A 32-bit machine is always on IDE, whatever is saved.
+    assert_eq!(
+        DiskBus::of(&Definition { architecture: Architecture::X86, ..x86(DiskController::Virtio) }),
+        DiskBus::Ide
+    );
 }
 
 // The definitions here take this computer's architecture and check the PC's devices.

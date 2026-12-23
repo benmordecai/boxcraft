@@ -365,3 +365,31 @@ fn disk_engine_is_refused_by_name_where_it_cannot_run_the_machine() {
         assert!(std::path::Path::new(disk["directory"].as_str().unwrap()).join("disk.raw").is_file());
     }
 }
+
+#[test]
+fn guest_reset_policy_is_saved_by_create_and_edit_without_changing_the_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lab.json");
+    let json = |args: &[&str]| -> Value {
+        let output = boxcraft().arg("--library").arg(&path).args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let omitted = json(&["create", "Default reset", "--memory-mib", "512"]);
+    assert!(omitted["config"].get("guest_reset").is_none());
+    let saved = json(&["create", "Power off on reset", "--memory-mib", "512", "--guest-reset", "power-off"]);
+    let id = saved["id"].as_str().unwrap();
+    assert_eq!(saved["config"]["guest_reset"], "shutdown");
+    let explain = json(&["config", id, "--explain"]);
+    let setting = explain["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|setting| setting["setting"] == "config.guest_reset")
+        .unwrap();
+    assert_eq!(setting["value"], "Power off");
+    if cfg!(target_os = "linux") {
+        assert_eq!(setting["here"], "used");
+    }
+    assert!(json(&["edit", id, "--guest-reset", "restart"])["config"].get("guest_reset").is_none());
+}
