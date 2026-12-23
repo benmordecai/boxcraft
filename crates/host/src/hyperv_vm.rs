@@ -209,7 +209,6 @@ pub fn power(v2: &dyn Cim, vm: &Vm, control: Control) -> Result<Done, String> {
 pub(crate) struct Link {
     pub frame: Arc<Mutex<Option<Frame>>>,
     pub notices: Sender<Notice>,
-    pub paste: Arc<Mutex<std::collections::VecDeque<String>>>,
 }
 
 /// How a console ended.
@@ -286,7 +285,7 @@ pub(crate) fn serve(v2: &dyn Cim, vm: &Vm, controls: &Receiver<Control>, link: &
                     report(link, press(v2, vm, seen.held, buttons));
                     seen.held = buttons;
                 }
-                control => match act(v2, vm, control, link) {
+                control => match act(v2, vm, control) {
                     Ok(Done::Off) => return Ended::Off,
                     Ok(Done::On(notice)) => {
                         match notice {
@@ -516,7 +515,7 @@ fn press(v2: &dyn Cim, vm: &Vm, held: u8, buttons: u8) -> Result<(), String> {
 }
 
 /// One console request other than the pointer.
-fn act(v2: &dyn Cim, vm: &Vm, control: Control, link: &Link) -> Result<Done, String> {
+fn act(v2: &dyn Cim, vm: &Vm, control: Control) -> Result<Done, String> {
     match control {
         Control::Key(sym, down) => {
             let Some(key) = crate::keys::virtual_key(sym) else { return Ok(Done::On(None)) };
@@ -525,19 +524,9 @@ fn act(v2: &dyn Cim, vm: &Vm, control: Control, link: &Link) -> Result<Done, Str
             run(v2, &keyboard.path, method, &[("keyCode", Value::U32(key.into()))]).map(|_| Done::On(None))
         }
         Control::Link(up) => cable(v2, vm, up),
-        Control::SendFile => {
-            let line = link.paste.lock().ok().and_then(|mut queue| queue.pop_front());
-            match line.as_deref().and_then(|line| line.strip_prefix("copy\t")?.split_once('\t')) {
-                Some((source, folder)) => copy(v2, vm, source, folder),
-                None => Ok(Done::On(None)),
-            }
-        }
-        // No clipboard channel here. The payload is taken so a later file
-        // send cannot pick it up in place of its own.
-        Control::Paste => {
-            let _ = link.paste.lock().map(|mut queue| queue.pop_front());
-            Ok(Done::On(None))
-        }
+        Control::SendFile { source, folder } => copy(v2, vm, &source, &folder),
+        // No clipboard channel here.
+        Control::Paste(_) => Ok(Done::On(None)),
         Control::Motion(..) | Control::Eject | Control::Resize(..) | Control::Monitor(_) | Control::Pointer(..) => {
             Ok(Done::On(None))
         }

@@ -686,7 +686,7 @@ impl LibraryTools {
                     _ => return Err("Unknown power action".into()),
                 };
                 let manager = open()?;
-                manager.control(id, control)?;
+                manager.control(id, control.clone())?;
                 let mut done = json!({"id":id, "requested":args["action"]});
                 // A paused guest's clock stood still. Say whether it was corrected, as `power resume` does.
                 if control == Control::Resume {

@@ -173,8 +173,7 @@ pub(crate) fn attach(
     let (tx, rx) = mpsc::sync_channel(1024);
     let (events, feed) = mpsc::channel();
     let frame = Arc::new(Mutex::new(None));
-    let paste: Arc<Mutex<std::collections::VecDeque<String>>> = Default::default();
-    let console = Console { tx, events: feed, frame: frame.clone(), paste: paste.clone() };
+    let console = Console { tx, events: feed, frame: frame.clone() };
     let notify = events.clone();
     thread::spawn(move || {
         for line in BufReader::new(output).lines().map_while(Result::ok) {
@@ -343,15 +342,14 @@ pub(crate) fn attach(
                     Reset => json!({"execute":"system_reset"}),
                     PowerOff => json!({"execute":"quit"}),
                     // Files reach a QEMU guest through its agent socket, not this console.
-                    // Its payload is still taken, so no later paste can pick it up.
-                    SendFile => {
-                        let _ = paste.lock().map(|mut queue| queue.pop_front());
-                        continue;
-                    }
-                    Paste => {
-                        let text = paste.lock().ok().and_then(|mut queue| queue.pop_front());
+                    SendFile { .. } => continue,
+                    Paste(paste) => {
                         // The machine's choice is enforced here, not only by the client.
-                        if let Some(text) = text.filter(|_| clipboard.to_guest) {
+                        // An automatic send from before the console was hidden is
+                        // dropped here, where delivery would happen, not only
+                        // where it was queued.
+                        if clipboard.to_guest && paste.still_wanted() {
+                            let text = paste.text();
                             let mut msg = vec![6, 0, 0, 0];
                             msg.extend((text.len() as u32).to_be_bytes());
                             msg.extend(text.as_bytes());
@@ -573,7 +571,15 @@ fn guest_cut(data: &[u8]) -> Cut {
     let Some(text) = text.get(..u32::from_be_bytes(*len) as usize) else { return Cut::Ignore };
     let text = String::from_utf8_lossy(text);
     let text = text.trim_end_matches('\0');
-    if text.is_empty() { Cut::Ignore } else { Cut::Tell(Notice::Clipboard(text.to_owned())) }
+    if text.is_empty() {
+        Cut::Ignore
+    } else if text.contains('\0') {
+        // A host clipboard may cut the text at the NUL. Refuse it whole
+        // rather than copy a truncation over the host's own text.
+        Cut::Tell(Notice::Message("The guest clipboard text holds a NUL character and was not copied".into()))
+    } else {
+        Cut::Tell(Notice::Clipboard { text: text.to_owned(), at: std::time::Instant::now() })
+    }
 }
 
 fn receive(
@@ -860,9 +866,13 @@ fn guest_clipboard_messages_are_text_only_and_bounded() {
         assert!(matches!(guest_cut(ignored), Cut::Ignore));
     }
     let text = "caf\u{e9}\0";
-    assert!(matches!(guest_cut(&provide(text.as_bytes())), Cut::Tell(Notice::Clipboard(t)) if t == "caf\u{e9}"));
+    assert!(
+        matches!(guest_cut(&provide(text.as_bytes())), Cut::Tell(Notice::Clipboard { text: t, .. }) if t == "caf\u{e9}")
+    );
     let most = vec![b'a'; Clipboard::MAX_BYTES];
-    assert!(matches!(guest_cut(&provide(&most)), Cut::Tell(Notice::Clipboard(t)) if t.len() == most.len()));
+    assert!(
+        matches!(guest_cut(&provide(&most)), Cut::Tell(Notice::Clipboard { text: t, .. }) if t.len() == most.len())
+    );
     let over = vec![b'a'; Clipboard::MAX_BYTES + 1];
     assert!(matches!(guest_cut(&provide(&over)), Cut::Tell(Notice::Message(_))));
     // A declared length beyond the payload is dropped, not read out of bounds.
@@ -909,7 +919,7 @@ fn clipboard_text_crosses_qemu_only_in_the_allowed_direction() {
     let (sender, receiver) = (viewer(true), viewer(false));
     let copied = |console: &Console| loop {
         match console.events.recv_timeout(Duration::from_secs(2)) {
-            Ok(Notice::Clipboard(text)) => return Some(text),
+            Ok(Notice::Clipboard { text, .. }) => return Some(text),
             Ok(Notice::Error(e)) => panic!("{e}"),
             Ok(_) => {}
             Err(_) => return None,
@@ -957,11 +967,11 @@ fn embedded_console_roundtrip() {
     }
     assert!(got_display && running, "running {running} display {got_display}");
     for action in [Control::Pause, Control::Resume, Control::Reset] {
-        console.send(action).unwrap();
+        console.send(action.clone()).unwrap();
         loop {
             let notice = console.events.recv_timeout(Duration::from_secs(3)).unwrap();
-            if matches!((action, &notice), (Control::Pause, Notice::Paused) | (Control::Resume, Notice::Running))
-                || matches!((action,&notice),(Control::Reset,Notice::Message(m)) if m=="Guest reset")
+            if matches!((&action, &notice), (Control::Pause, Notice::Paused) | (Control::Resume, Notice::Running))
+                || matches!((&action, &notice), (Control::Reset, Notice::Message(m)) if m == "Guest reset")
             {
                 break;
             }

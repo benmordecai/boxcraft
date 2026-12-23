@@ -472,7 +472,7 @@ pub fn execute(operation: Operation, library: Option<PathBuf>, allow_power: bool
         }
         Operation::Power { id, action, confirm } => {
             let control = power_control(action, confirm)?;
-            Manager::open(library)?.control(id, control)?;
+            Manager::open(library)?.control(id, control.clone())?;
             Ok(json!({"id": id, "requested": format!("{control:?}")}))
         }
     }

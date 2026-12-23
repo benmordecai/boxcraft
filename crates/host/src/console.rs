@@ -1,12 +1,61 @@
 //! A console for one child process. No TCP listener or shared credentials. Clipboard text
-//! moves only on request, in the directions the machine allows.
-use std::collections::VecDeque;
+//! moves only in the directions the machine allows, on request or, for a machine that
+//! chose it, automatically while its console is shown.
 use std::sync::{
     Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
     mpsc::{Receiver, SyncSender},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Host text on its way to the guest clipboard. The text travels with the
+/// command, so a send can never take another send's payload, and a command
+/// the queue refuses leaves nothing behind for a later one to pick up.
+///
+/// A manual send, from the Devices command, is delivered whenever the
+/// runner reaches it. An automatic send carries the console epoch it was
+/// queued in: hiding, parking or reopening the console moves the epoch,
+/// and the runner drops an automatic send from an earlier epoch instead
+/// of delivering host text to the guest after the console was hidden.
+#[derive(Clone, Debug)]
+pub struct Paste {
+    text: String,
+    automatic: Option<(Arc<AtomicU64>, u64)>,
+}
+
+impl PartialEq for Paste {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+            && match (&self.automatic, &other.automatic) {
+                (None, None) => true,
+                (Some((epoch, queued)), Some((other_epoch, other_queued))) => {
+                    Arc::ptr_eq(epoch, other_epoch) && queued == other_queued
+                }
+                _ => false,
+            }
+    }
+}
+impl Eq for Paste {}
+
+impl Paste {
+    /// Text the user asked to send, delivered whenever the runner reaches it.
+    pub fn manual(text: String) -> Self {
+        Self { text, automatic: None }
+    }
+    /// Text automatic sync offered in the console epoch `epoch` now holds.
+    fn automatic(text: String, epoch: &Arc<AtomicU64>) -> Self {
+        Self { text, automatic: Some((Arc::clone(epoch), epoch.load(Ordering::SeqCst))) }
+    }
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+    /// Whether this send is still wanted when the runner reaches it. A
+    /// manual send always is; an automatic one only in its own epoch.
+    pub(crate) fn still_wanted(&self) -> bool {
+        self.automatic.as_ref().is_none_or(|(epoch, queued)| epoch.load(Ordering::SeqCst) == *queued)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Control {
     Pause,
     Resume,
@@ -23,12 +72,17 @@ pub enum Control {
     Motion(i16, i16, u8),
     /// Ask the guest for a display of this many pixels. The guest decides whether to follow.
     Resize(u16, u16),
-    /// Offer the text queued by [`Console::send_clipboard`] to the guest.
-    Paste,
+    /// Offer this host text to the guest clipboard. Prefer
+    /// [`Console::send_clipboard`], which checks the text first.
+    Paste(Paste),
     /// Show this guest monitor, counted from 0. Frames, pointer positions and size requests follow it.
     Monitor(usize),
-    /// Copy the file queued by [`Console::send_file`] into the guest.
-    SendFile,
+    /// Copy this host file into the guest folder, keeping its name. Prefer
+    /// [`Console::send_file`], which checks the file and the path first.
+    SendFile {
+        source: String,
+        folder: String,
+    },
 }
 #[derive(Debug)]
 pub enum Notice {
@@ -36,8 +90,13 @@ pub enum Notice {
     Paused,
     Error(String),
     Message(String),
-    /// Text the guest copied. The client decides whether it reaches the host clipboard.
-    Clipboard(String),
+    /// Text the guest copied, and when the runner received it. The client
+    /// decides whether it reaches the host clipboard; the time tells a copy
+    /// made while the console was shown and running from one queued before.
+    Clipboard {
+        text: String,
+        at: std::time::Instant,
+    },
     /// What the guest reports about itself, when it changed.
     Guest(crate::GuestInfo),
     /// The guest has more than one monitor and the console now shows this one, counted from 0.
@@ -57,11 +116,6 @@ pub struct Console {
     pub(crate) tx: SyncSender<Control>,
     pub(crate) events: Receiver<Notice>,
     pub(crate) frame: Arc<Mutex<Option<Frame>>>,
-    /// Payloads queued by [`Console::send_clipboard`] and [`Console::send_file`],
-    /// one per queued command, in order. Each command takes its own payload, so
-    /// a later send cannot replace the text of one still waiting to be consumed,
-    /// and a command the queue refuses leaves no payload behind.
-    pub(crate) paste: Arc<Mutex<VecDeque<String>>>,
 }
 
 /// Whether host text is longer than [`Console::send_clipboard`] accepts. Automatic sync
@@ -70,21 +124,42 @@ pub fn clipboard_text_too_large(text: &str) -> bool {
     text.len() > boxcraft_model::Clipboard::MAX_BYTES
 }
 
+/// The most clipboard text, in bytes, that crosses in either direction.
+pub fn clipboard_text_limit() -> usize {
+    boxcraft_model::Clipboard::MAX_BYTES
+}
+
 impl Console {
     pub fn send(&self, cmd: Control) -> Result<(), String> {
-        self.tx.try_send(cmd).map_err(|e| e.to_string())
+        self.tx.try_send(cmd).map_err(|e| match e {
+            std::sync::mpsc::TrySendError::Full(_) => "The console is busy; try again".to_owned(),
+            std::sync::mpsc::TrySendError::Disconnected(_) => "The console is closed".to_owned(),
+        })
     }
-    /// Queue host text for the guest clipboard. The session drops it unless the machine
-    /// allows host to guest sharing. Returns the number of characters queued.
+    /// Queue host text for the guest clipboard, as the Devices command does.
+    /// The session drops it unless the machine allows host to guest sharing.
+    /// Returns the number of characters queued.
     pub fn send_clipboard(&self, text: String) -> Result<usize, String> {
-        if text.is_empty() {
+        self.queue_paste(Paste::manual(text))
+    }
+    /// Queue host text automatic sync offered in the console epoch `epoch`
+    /// now holds. Moving the epoch, as hiding or reopening the console
+    /// does, drops the send if the runner has not reached it yet.
+    pub fn send_clipboard_automatic(&self, text: String, epoch: &Arc<AtomicU64>) -> Result<usize, String> {
+        self.queue_paste(Paste::automatic(text, epoch))
+    }
+    fn queue_paste(&self, paste: Paste) -> Result<usize, String> {
+        if paste.text().is_empty() {
             return Err("The host clipboard has no text".into());
         }
-        if clipboard_text_too_large(&text) {
+        if clipboard_text_too_large(paste.text()) {
             return Err("The host clipboard text is larger than 64 KiB and was not sent".into());
         }
-        let count = text.chars().count();
-        self.queue_payload(Control::Paste, text)?;
+        if paste.text().contains('\0') {
+            return Err("The host clipboard text holds a NUL character and was not sent".into());
+        }
+        let count = paste.text().chars().count();
+        self.send(Control::Paste(paste))?;
         Ok(count)
     }
     /// Queue one host file of up to 64 MiB for a console that copies files itself, which only
@@ -107,16 +182,7 @@ impl Console {
         if unusable(source) || unusable(folder) {
             return Err("File names with control characters cannot be sent".into());
         }
-        self.queue_payload(Control::SendFile, format!("copy\t{source}\t{folder}"))
-    }
-    /// Queue a command and its payload together. The payload lock is held across
-    /// the send, so the consumer cannot take the command before its payload is
-    /// in place, and a refused command queues no payload for a later one to take.
-    fn queue_payload(&self, cmd: Control, payload: String) -> Result<(), String> {
-        let mut queue = self.paste.lock().map_err(|e| e.to_string())?;
-        self.send(cmd)?;
-        queue.push_back(payload);
-        Ok(())
+        self.send(Control::SendFile { source: source.to_owned(), folder: folder.to_owned() })
     }
     pub fn next_event(&self) -> Option<Notice> {
         self.events.try_recv().ok()
@@ -157,17 +223,22 @@ pub(crate) mod qemu;
 fn each_queued_send_keeps_its_own_payload_and_a_refused_one_queues_none() {
     let (tx, rx) = std::sync::mpsc::sync_channel::<Control>(2);
     let (_notices, events) = std::sync::mpsc::channel();
-    let console = Console { tx, events, frame: Default::default(), paste: Default::default() };
-    // A manual send, then an automatic one before either is consumed: the
-    // second cannot replace the first send's text.
+    let console = Console { tx, events, frame: Default::default() };
+    let epoch = Arc::new(AtomicU64::new(0));
+    // A manual send, then an automatic one before either is consumed: each
+    // command carries its own text, so neither can take the other's.
     console.send_clipboard("manual".into()).unwrap();
-    console.send_clipboard("automatic".into()).unwrap();
-    // The command queue is full, so this send is refused and queues no payload
+    console.send_clipboard_automatic("automatic".into(), &epoch).unwrap();
+    // The command queue is full, so this send is refused and queues nothing
     // for a later command to pick up by mistake.
     assert!(console.send_clipboard("refused".into()).is_err());
-    assert_eq!(rx.try_recv().unwrap(), Control::Paste);
-    assert_eq!(rx.try_recv().unwrap(), Control::Paste);
+    let Control::Paste(manual) = rx.try_recv().unwrap() else { panic!("a paste") };
+    let Control::Paste(automatic) = rx.try_recv().unwrap() else { panic!("a paste") };
     assert!(rx.try_recv().is_err());
-    let queued: Vec<String> = console.paste.lock().unwrap().drain(..).collect();
-    assert_eq!(queued, ["manual", "automatic"]);
+    assert_eq!((manual.text(), automatic.text()), ("manual", "automatic"));
+    // Hiding the console moves the epoch: the automatic send still queued
+    // then is dropped by the runner, and the manual one is not.
+    assert!(manual.still_wanted() && automatic.still_wanted());
+    epoch.fetch_add(1, Ordering::SeqCst);
+    assert!(manual.still_wanted() && !automatic.still_wanted());
 }

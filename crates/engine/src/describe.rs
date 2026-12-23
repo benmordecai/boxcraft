@@ -176,7 +176,12 @@ fn reads(machine: &Machine, runner: Runner, key: &str, linux_only: bool) -> Here
     if runner != Runner::Native {
         return qemu_reads(machine, runner == Runner::Linux, key);
     }
-    let _ = (machine, key);
+    let _ = machine;
+    // Hyper-V has no clipboard channel here, so a clipboard choice saved on
+    // another computer does nothing. Apple's framework reads the directions.
+    if key.starts_with("config.clipboard") && runner == Runner::Native && !cfg!(target_os = "macos") {
+        return Here::Unused;
+    }
     if linux_only && runner != Runner::Linux { Here::Unused } else { Here::Used }
 }
 
@@ -190,11 +195,16 @@ impl Setting {
 /// What the automatic-sync choice does for this machine. Apple's framework shares by
 /// itself when both directions are allowed and ignores the choice, so saying text then
 /// moves only with the Devices commands would be wrong for an Apple-managed disk.
-fn automatic_clipboard_about(apple_managed: bool) -> &'static str {
-    if apple_managed {
-        "Apple's framework keeps the two clipboards in step by itself when both directions above are allowed, whatever this says. With one direction allowed it shares nothing."
-    } else {
-        "Whether the console keeps the two clipboards in step by itself, in each direction allowed above. Off, text moves only with the console's Devices commands."
+/// Hyper-V has no clipboard channel, so the choice does nothing there.
+fn automatic_clipboard_about(runner: Runner) -> &'static str {
+    match runner {
+        Runner::Native if cfg!(target_os = "macos") => {
+            "Apple's framework keeps the two clipboards in step by itself when both directions above are allowed, whatever this says. With one direction allowed it shares nothing."
+        }
+        Runner::Native => "Hyper-V has no clipboard channel here, so this choice does nothing on this computer.",
+        Runner::Linux | Runner::Qemu => {
+            "Whether the console keeps the two clipboards in step by itself, in each direction allowed above. Off, text moves only with the console's Devices commands."
+        }
     }
 }
 
@@ -299,7 +309,7 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             "config.clipboard.automatic",
             "Automatic clipboard sync",
             on(c.clipboard.automatic),
-            automatic_clipboard_about(cfg!(target_os = "macos") && runner == Runner::Native),
+            automatic_clipboard_about(runner),
             General,
             false,
         ),
@@ -743,14 +753,26 @@ mod tests {
     fn automatic_clipboard_sync_is_described_as_apples_framework_ignoring_it() {
         // A QEMU disk keeps the manual-only explanation; an Apple-managed disk does not,
         // because the framework shares automatically there whatever the choice says.
-        assert!(automatic_clipboard_about(false).contains("Devices commands"));
-        let apple = automatic_clipboard_about(true);
-        assert!(apple.contains("whatever this says") && !apple.contains("Devices commands"), "{apple}");
+        assert!(automatic_clipboard_about(Runner::Linux).contains("Devices commands"));
+        assert!(automatic_clipboard_about(Runner::Qemu).contains("Devices commands"));
+        let native = automatic_clipboard_about(Runner::Native);
+        if cfg!(target_os = "macos") {
+            assert!(native.contains("whatever this says") && !native.contains("Devices commands"), "{native}");
+        } else {
+            // Hyper-V: no clipboard channel, and the row reads as unused here.
+            assert!(native.contains("does nothing"), "{native}");
+            let shared = machine(json!({"clipboard": {"to_guest": true, "to_host": true, "automatic": true}}));
+            let rows = describe_for(&shared, Runner::Native);
+            for key in ["config.clipboard.to_guest", "config.clipboard.to_host", "config.clipboard.automatic"] {
+                let row = rows.iter().find(|row| row.key == key).unwrap();
+                assert_eq!(row.here, Here::Unused, "{key}");
+            }
+        }
         // The row itself carries that explanation, for the configuration page and
         // `config --explain` alike.
         let rows = describe_for(&machine(json!({})), Runner::Native);
         let row = rows.iter().find(|row| row.key == "config.clipboard.automatic").unwrap();
-        assert_eq!(row.about, automatic_clipboard_about(cfg!(target_os = "macos")));
+        assert_eq!(row.about, automatic_clipboard_about(Runner::Native));
     }
 
     #[test]

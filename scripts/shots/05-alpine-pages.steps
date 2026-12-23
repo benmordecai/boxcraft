@@ -2,8 +2,10 @@ click Alpine, Alpine Linux   ·   Powered off
 rclick Alpine, Alpine Linux   ·   Powered off
 shot machine-menu
 click Settings…
+scroll 700 400 -180
 move 990 690
 shot settings-general
+scroll 700 400 180
 click System
 scroll 600 400 -220
 move 990 690

@@ -38,15 +38,10 @@ pub(crate) fn spawn_with(
     let frame = Arc::new(Mutex::new(None));
     let slot = Arc::clone(&frame);
     std::thread::spawn(move || read(input, &slot, &notices));
-    // Apple's framework shares the clipboard itself, so a queued payload is
-    // taken and dropped here rather than left for a later command to pick up.
-    let paste: Arc<Mutex<std::collections::VecDeque<String>>> = Default::default();
-    let queued = Arc::clone(&paste);
+    // Apple's framework shares the clipboard itself, so paste and file
+    // commands have no line here and are dropped with their payloads.
     std::thread::spawn(move || {
         for control in rx {
-            if matches!(control, Control::Paste | Control::SendFile) {
-                let _ = queued.lock().map(|mut queue| queue.pop_front());
-            }
             if let Some(line) = line(control)
                 && writeln!(ours, "{line}").is_err()
             {
@@ -57,7 +52,7 @@ pub(crate) fn spawn_with(
         // guest off, remove its temporary files and exit.
         let _ = ours.shutdown(std::net::Shutdown::Write);
     });
-    Ok(super::LiveSession::local(child, Some(super::Console { tx, events, frame, paste })))
+    Ok(super::LiveSession::local(child, Some(super::Console { tx, events, frame })))
 }
 
 /// A disk guest that another process started runs detached, with no window and no console of its
@@ -177,9 +172,9 @@ fn line(control: Control) -> Option<String> {
         Control::Motion(..)
         | Control::Eject
         | Control::Link(_)
-        | Control::Paste
+        | Control::Paste(_)
         | Control::Monitor(_)
-        | Control::SendFile => return None,
+        | Control::SendFile { .. } => return None,
     })
 }
 

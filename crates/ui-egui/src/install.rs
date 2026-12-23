@@ -97,7 +97,7 @@ fn engine_line(engine: DiskEngine, config: &Definition) -> String {
         DiskEngine::Qemu => {
             // An offline snapshot of a UEFI disk keeps its variables file too.
             format!(
-                "{}   ·   A QCOW2 disk. Gives snapshots, clone, resize, export, Trash, suspend, shared folders over 9p, clipboard text in the directions you allow, from the console's Devices menu, and a guest that keeps running in the background and can be reconnected.",
+                "{}   ·   A QCOW2 disk. Gives snapshots, clone, resize, export, Trash, suspend, shared folders over 9p, clipboard text in the directions you allow, from the console's Devices menu or kept in step automatically when that box is ticked, and a guest that keeps running in the background and can be reconnected.",
                 qemu_label(config)
             )
         }

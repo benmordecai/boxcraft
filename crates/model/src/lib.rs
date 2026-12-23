@@ -298,7 +298,7 @@ impl Clipboard {
 
     /// No direction is allowed, so the definition leaves the clipboard out altogether.
     /// Automatic sync alone shares nothing and is not kept.
-    pub fn is_default(&self) -> bool {
+    pub fn is_absent(&self) -> bool {
         self.is_off()
     }
 
@@ -385,7 +385,7 @@ pub struct Definition {
     /// Guest monitors on a QEMU disk boot on Linux: 1 or 2. Left out while 1.
     #[serde(default = "one_monitor", skip_serializing_if = "is_one_monitor")]
     pub monitors: u8,
-    #[serde(default, skip_serializing_if = "Clipboard::is_default")]
+    #[serde(default, skip_serializing_if = "Clipboard::is_absent")]
     pub clipboard: Clipboard,
     /// One guest serial port for a QEMU disk boot on Linux: a capped log file or a private socket in the machine folder.
     #[serde(default, skip_serializing_if = "Serial::is_off")]

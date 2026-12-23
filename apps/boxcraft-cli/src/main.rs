@@ -801,7 +801,8 @@ struct Options {
     clipboard_to_host: Option<bool>,
     /// true or false. Keep the host and guest clipboards in step automatically while the desktop console
     /// is shown, in each direction allowed. Off by default, including for machines saved before it
-    /// existed; without it, text moves only with the console's Devices commands. An Apple disk on a Mac
+    /// existed; without it, text moves only with the console's Devices commands. It needs a direction
+    /// allowed and is not kept on its own. An Apple disk on a Mac
     /// already shares automatically when both directions are true, so this changes nothing there.
     #[arg(long)]
     clipboard_automatic: Option<bool>,
@@ -1544,7 +1545,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 DeviceAction::Disconnect => Control::Link(false),
                 DeviceAction::Eject => Control::Eject,
             };
-            open()?.control(id, control)?;
+            open()?.control(id, control.clone())?;
             json!({"id":id,"requested":format!("{control:?}")})
         }
         Command::NetworkDelay { id, ms } => {
@@ -1554,7 +1555,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::Power { id, action, confirm } => {
             let control = boxcraft_provider::power_control(action, confirm)?;
             let manager = open()?;
-            manager.control(id, control)?;
+            manager.control(id, control.clone())?;
             let mut done = json!({"id":id,"requested":format!("{control:?}")});
             // A paused guest's clock stood still. Say whether it was corrected.
             if control == Control::Resume {

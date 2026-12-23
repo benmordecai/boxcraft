@@ -341,7 +341,7 @@ fn run(
             .map(Outcome::Console)
         }
         Request::Connect => manager.reconnect(id).map(Outcome::Console),
-        Request::Power(action) => manager.control(id, action).map(|()| {
+        Request::Power(action) => manager.control(id, action.clone()).map(|()| {
             // A paused guest's clock stood still.
             let clock = match action {
                 // Only a QEMU session has the guest agent that sets the clock.

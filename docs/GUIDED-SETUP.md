@@ -16,7 +16,7 @@ For an existing powered-off machine, **Settings** lists its categories on the le
 
 ![BoxCraft proposing editable hardware for a verified Debian installer based on its ISO volume label](guided-setup.png)
 
-![The General tab of Machine settings on Linux with name, guest OS, group, notes, favorite and the clipboard permissions](settings-general.png)
+![The General page of Machine settings on Linux, scrolled to group, notes, favorite and the three clipboard permissions](settings-general.png)
 
 ![The Hardware tab of Machine settings on Linux with CPU sockets, CPU model, nested virtualization, memory, the memory balloon and the TPM option](settings-hardware.png)
 

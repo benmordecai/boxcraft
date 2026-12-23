@@ -1361,7 +1361,7 @@ impl Desktop {
             return;
         }
         let suspended = !background && running.is_none() && self.suspended.contains(&id);
-        if let Some(control) = self.confirm_power.filter(|_| background || suspended) {
+        if let Some(control) = self.confirm_power.clone().filter(|_| background || suspended) {
             let reset = control == Control::Reset;
             Text::new(if suspended {
                 "Discard the saved state? The guest loses its unsaved work and starts from its disk, as after a power cut."
