@@ -130,7 +130,7 @@ mod tests {
         let id = manager.create(Definition { name: "Lab".into(), ..Default::default() }).unwrap();
         assert!(manager.get(id).unwrap().config.clipboard.is_off());
         assert!(!fs::read_to_string(&path).unwrap().contains("clipboard"));
-        let one_way = Clipboard { to_guest: true, to_host: false };
+        let one_way = Clipboard { to_guest: true, to_host: false, automatic: false };
         let config = Definition { clipboard: one_way, ..manager.get(id).unwrap().config.clone() };
         // A QEMU disk shares the clipboard on Linux and a Mac, and elsewhere it is refused when saved. A
         // library saved on those hosts still holds it.

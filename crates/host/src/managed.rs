@@ -2244,7 +2244,10 @@ fn every_linux_only_setting_the_definition_asks_for_is_refused_off_linux_under_i
             LinuxOnly::SecondMonitor,
             Definition { monitors: 2, display: boxcraft_model::DisplayAdapter::Virtio, ..x86() },
         ),
-        (LinuxOnly::Clipboard, Definition { clipboard: Clipboard { to_guest: true, to_host: false }, ..x86() }),
+        (
+            LinuxOnly::Clipboard,
+            Definition { clipboard: Clipboard { to_guest: true, to_host: false, automatic: false }, ..x86() },
+        ),
         (LinuxOnly::Balloon, Definition { balloon: true, ..x86() }),
         (
             LinuxOnly::RemoteDisplay,

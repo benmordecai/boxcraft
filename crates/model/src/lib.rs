@@ -243,8 +243,10 @@ impl Architecture {
     }
 }
 
-/// Opt-in text clipboard sharing with the embedded console, one choice per direction.
-/// Nothing is shared unless the guest runs spice-vdagent.
+/// Opt-in text clipboard sharing with the embedded console, one choice per direction. The
+/// directions allow the console's Devices commands. Keeping the two clipboards in step
+/// automatically is a further choice of its own, off until chosen, so a machine saved before
+/// it existed keeps the manual behaviour. Nothing is shared unless the guest runs spice-vdagent.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Clipboard {
@@ -252,27 +254,70 @@ pub struct Clipboard {
     pub to_guest: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub to_host: bool,
+    /// Keep the host and guest clipboards in step automatically while the console is shown,
+    /// in each direction allowed above. Left out while off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automatic: bool,
 }
 
 impl Clipboard {
     /// Largest UTF-8 text passed in either direction. Longer text is refused, never truncated.
     pub const MAX_BYTES: usize = 64 * 1024;
 
+    /// No direction is allowed, so nothing is shared, whatever automatic sync says.
     pub fn is_off(&self) -> bool {
         !(self.to_guest || self.to_host)
+    }
+
+    /// Nothing is chosen, so the definition leaves the clipboard out altogether.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
     }
 
     /// Apple's framework shares in both directions or not at all, so a Mac shares only when both are allowed.
     pub fn both(&self) -> bool {
         self.to_guest && self.to_host
     }
+
+    /// Automatic sync may send host text to the guest: chosen, and that direction allowed.
+    pub fn syncs_to_guest(&self) -> bool {
+        self.automatic && self.to_guest
+    }
+
+    /// Automatic sync may copy guest text to the host: chosen, and that direction allowed.
+    pub fn syncs_to_host(&self) -> bool {
+        self.automatic && self.to_host
+    }
 }
 
 #[test]
 fn a_host_that_cannot_limit_a_direction_shares_only_when_both_are_allowed() {
     for (to_guest, to_host) in [(false, false), (true, false), (false, true), (true, true)] {
-        assert_eq!(Clipboard { to_guest, to_host }.both(), to_guest && to_host);
+        assert_eq!(Clipboard { to_guest, to_host, automatic: false }.both(), to_guest && to_host);
     }
+}
+
+#[test]
+fn automatic_clipboard_sync_is_off_until_chosen_and_each_direction_still_gates_it() {
+    // A machine saved before automatic sync existed keeps the manual Devices behaviour.
+    let saved: Clipboard = serde_json::from_str(r#"{"to_guest":true,"to_host":true}"#).unwrap();
+    assert!(!saved.automatic && !saved.syncs_to_guest() && !saved.syncs_to_host());
+    for automatic in [false, true] {
+        for (to_guest, to_host) in [(false, false), (true, false), (false, true), (true, true)] {
+            let clipboard = Clipboard { to_guest, to_host, automatic };
+            assert_eq!(clipboard.syncs_to_guest(), automatic && to_guest);
+            assert_eq!(clipboard.syncs_to_host(), automatic && to_host);
+            // Automatic sync alone shares nothing and asks for no agent channel.
+            assert_eq!(clipboard.is_off(), !(to_guest || to_host));
+        }
+    }
+    // The choice is kept as saved, even with no direction allowed yet, and an untouched
+    // machine writes no clipboard member at all.
+    let config = Definition { clipboard: Clipboard { automatic: true, ..Default::default() }, ..Default::default() };
+    let written = serde_json::to_string(&config).unwrap();
+    assert!(written.contains(r#""clipboard":{"automatic":true}"#), "{written}");
+    assert_eq!(serde_json::from_str::<Definition>(&written).unwrap(), config);
+    assert!(!serde_json::to_string(&Definition::default()).unwrap().contains("clipboard"));
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -302,7 +347,7 @@ pub struct Definition {
     /// Guest monitors on a QEMU disk boot on Linux: 1 or 2. Left out while 1.
     #[serde(default = "one_monitor", skip_serializing_if = "is_one_monitor")]
     pub monitors: u8,
-    #[serde(default, skip_serializing_if = "Clipboard::is_off")]
+    #[serde(default, skip_serializing_if = "Clipboard::is_default")]
     pub clipboard: Clipboard,
     /// One guest serial port for a QEMU disk boot on Linux: a capped log file or a private socket in the machine folder.
     #[serde(default, skip_serializing_if = "Serial::is_off")]

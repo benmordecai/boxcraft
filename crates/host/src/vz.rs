@@ -369,7 +369,7 @@ fn apple_shared_folder_roundtrip() {
     };
     let shares = [share("docs", &docs, true), share("work", &work, false)];
     let shared = std::env::var_os("BOXCRAFT_TEST_CLIPBOARD").is_some_and(|value| value == "1");
-    let clipboard = boxcraft_model::Clipboard { to_guest: true, to_host: shared };
+    let clipboard = boxcraft_model::Clipboard { to_guest: true, to_host: shared, automatic: false };
     let config =
         boxcraft_model::Definition { name: "Shares".into(), memory_mib: 1024, clipboard, ..Default::default() };
     let iso = std::path::Path::new(&iso);

@@ -285,6 +285,14 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             false,
         ),
         row(
+            "config.clipboard.automatic",
+            "Automatic clipboard sync",
+            on(c.clipboard.automatic),
+            "Whether the console keeps the two clipboards in step by itself, in each direction allowed above. Off, text moves only with the console's Devices commands.",
+            General,
+            false,
+        ),
+        row(
             "config.guest_agent",
             "Guest agent channel",
             match c.guest_agent {
@@ -647,7 +655,7 @@ mod tests {
     fn every_saved_setting_is_described_and_a_change_to_it_shows() {
         // Every optional member set away from its default, so each one is written out.
         let full = machine(json!({
-            "display": "virtio", "render_node": "/dev/dri/renderD129", "monitors": 2, "cpus": 2, "disk_controller": "ide", "clipboard": {"to_guest": true, "to_host": true}, "serial": "log", "tpm": true,
+            "display": "virtio", "render_node": "/dev/dri/renderD129", "monitors": 2, "cpus": 2, "disk_controller": "ide", "clipboard": {"to_guest": true, "to_host": true, "automatic": true}, "serial": "log", "tpm": true,
             "firmware": "uefi", "architecture": "x86_64", "secure_boot": "capable", "auto_snapshots": 3,
             "processor": {"sockets": 2, "nested": true, "model": "baseline"}, "sound": true, "balloon": true,
             "overcommit": true, "network_delay_ms": 20, "remote_display": {"port": 5901, "address": "0.0.0.0"},
@@ -709,7 +717,7 @@ mod tests {
         if cfg!(not(target_os = "linux")) {
             assert_eq!(here(&balloon, Runner::Qemu, "config.balloon"), Here::Refused);
             assert_eq!(here(&pc, Runner::Qemu, "config.balloon"), Here::Unused);
-            // Both clipboard members belong to the one feature, which a Mac's QEMU also gives.
+            // The clipboard members belong to the one feature, which a Mac's QEMU also gives.
             let shared = machine(json!({"clipboard": {"to_guest": true, "to_host": false}}));
             let clipboard = if cfg!(target_os = "macos") { Here::Used } else { Here::Refused };
             assert_eq!(here(&shared, Runner::Qemu, "config.clipboard.to_host"), clipboard);

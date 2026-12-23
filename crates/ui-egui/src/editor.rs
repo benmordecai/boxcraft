@@ -1110,9 +1110,12 @@ impl Editor {
             Checkbox::new(Bind::bound(&mut self.clipboard.to_host))
                 .label("Allow copying guest clipboard text to the host")
                 .show(ui);
+            Checkbox::new(Bind::bound(&mut self.clipboard.automatic))
+                .label("Keep the clipboards in step automatically")
+                .show(ui);
             caption(
                 ui,
-                "Off by default. The guest must run spice-vdagent, otherwise nothing is shared. Text only, up to 64 KiB, from the console's Devices menu after the next disk boot.",
+                "All off by default. The two directions allow the console's Devices commands, and without the automatic box text moves only when you choose one of them. With it ticked, while the console is shown, text you copy on this computer can be pasted in the guest and text copied in the guest replaces this computer's clipboard, in each direction allowed above. The guest must run spice-vdagent, otherwise nothing is shared. Text only, up to 64 KiB. The choices apply after the next disk boot.",
             );
         } else if super::APPLE_MANAGED_HOST {
             // A one-way choice saved on another host stays as it is until this box changes.
@@ -1120,7 +1123,10 @@ impl Editor {
             let mut both = was;
             Checkbox::new(Bind::bound(&mut both)).label("Share the clipboard with the guest").show(ui);
             if both != was {
-                self.clipboard = Clipboard { to_guest: both, to_host: both };
+                // Only the directions change here; an automatic choice saved for a QEMU
+                // disk elsewhere is kept as it is.
+                self.clipboard.to_guest = both;
+                self.clipboard.to_host = both;
             }
             caption(
                 ui,

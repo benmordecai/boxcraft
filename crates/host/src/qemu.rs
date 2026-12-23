@@ -899,7 +899,7 @@ fn clipboard_text_crosses_qemu_only_in_the_allowed_direction() {
         .unwrap();
     let viewer = |to_guest| {
         let path = socket.clone();
-        let allow = Clipboard { to_guest, to_host: !to_guest };
+        let allow = Clipboard { to_guest, to_host: !to_guest, automatic: false };
         attach(io::sink(), io::empty(), move || connect(&path), None, (), Some(Notice::Running), allow)
     };
     let (sender, receiver) = (viewer(true), viewer(false));

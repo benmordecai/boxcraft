@@ -325,11 +325,12 @@ impl Running {
                     }
                 }
                 Notice::Clipboard(text) => {
-                    // With the direction allowed and the console shown, the guest's copy
-                    // reaches the host clipboard at once. The Devices command stays as
-                    // the retry when the write fails or the console was not shown.
+                    // For a machine that chose automatic sync, with this direction allowed
+                    // and the console shown, the guest's copy reaches the host clipboard at
+                    // once. Otherwise the Devices command is how it crosses, and it stays
+                    // as the retry when the write fails or the console was not shown.
                     if self.visible
-                        && self.session.clipboard().to_host
+                        && self.session.clipboard().syncs_to_host()
                         && guest_text_to_write(self.host_seen.as_deref(), &text)
                     {
                         self.info = match host_clipboard().write_text(&text) {
@@ -355,8 +356,8 @@ impl Running {
                 }
             }
         }
-        // Automatic clipboard sync to the guest, inlined so the console borrow and
-        // the sync state stay disjoint fields. The host clipboard is read a few
+        // Automatic clipboard sync to the guest, for a machine that chose it, inlined so the
+        // console borrow and the sync state stay disjoint fields. The host clipboard is read a few
         // times a second while the console is shown; a change goes to the guest,
         // and returning focus re-offers the current text in case the guest
         // clipboard moved on meanwhile. A read that fails, as an unfocused Wayland
@@ -366,7 +367,7 @@ impl Running {
             let returned = focused && !self.was_focused;
             self.was_focused = focused;
             let due = returned || self.clipboard_poll.is_none_or(|read| read.elapsed() >= Duration::from_millis(400));
-            if self.visible && self.status == "Running" && self.session.clipboard().to_guest && due {
+            if self.visible && self.status == "Running" && self.session.clipboard().syncs_to_guest() && due {
                 self.clipboard_poll = Some(Instant::now());
                 if let Ok(text) = host_clipboard().read_text() {
                     let text = text.unwrap_or_default();
